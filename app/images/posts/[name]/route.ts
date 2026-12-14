@@ -3,6 +3,7 @@ import { ImageResponse } from "next/og";
 
 import { getCoverDefinition, type CoverTheme } from "@/lib/covers";
 import { DeveloperWorkbench } from "@/lib/cover-artworks/developer-workbench";
+import { RollerCoaster } from "@/lib/cover-artworks/roller-coaster";
 import { SpecLifecycle } from "@/lib/cover-artworks/spec-lifecycle";
 import { WorldTimeline } from "@/lib/cover-artworks/world-timeline";
 
@@ -1840,6 +1841,10 @@ function renderTropicalJourney() {
 }
 
 const coverRenderers: Record<CoverTheme, () => ReturnType<typeof panel>> = {
+  "roller-coaster": () => panel(
+    { display: "flex", width: "100%", height: "100%" },
+    createElement(RollerCoaster),
+  ),
   "developer-workbench": () => panel(
     { display: "flex", width: "100%", height: "100%" },
     createElement(DeveloperWorkbench),

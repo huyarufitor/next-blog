@@ -11,6 +11,7 @@ export type CoverTheme =
   | "tropical-journey"
   | "world-timeline"
   | "spec-lifecycle"
+  | "roller-coaster"
   | "developer-workbench";
 
 export type CoverDefinition = {
@@ -20,6 +21,14 @@ export type CoverDefinition = {
 };
 
 const coverDefinitions = new Map<string, CoverDefinition>([
+  [
+    "gpt-6-3-astra-project-maintenance.png",
+    {
+      name: "gpt-6-3-astra-project-maintenance.png",
+      title: "GPT-6.3 Astra 更会写代码了，它也更会维护项目了吗？",
+      theme: "roller-coaster",
+    },
+  ],
   [
     "2026-thailand-honeymoon.png",
     {

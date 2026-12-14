@@ -58,13 +58,18 @@ describe("category queries", () => {
     expect(
       categories.find((category) => category.slug === "technical-practice")
         ?.count,
-    ).toBe(10);
+    ).toBe(11);
   });
 
   it("filters posts by category slug", async () => {
     const posts = await getPostsByCategory("technical-practice");
 
-    expect(posts).toHaveLength(10);
+    expect(posts).toHaveLength(11);
+    expect(posts).toContainEqual(expect.objectContaining({
+      slug: "gpt-6-3-astra-project-maintenance",
+      draft: false,
+      unlisted: false,
+    }));
     expect(posts.every((post) => post.category.slug === "technical-practice")).toBe(true);
   });
 });

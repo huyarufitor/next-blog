@@ -123,7 +123,7 @@ export default async function PostPage({ params }: PostPageProps) {
       </header>
 
       <div className="grid gap-10 xl:grid-cols-[minmax(0,1fr)_18rem]">
-        <div className="surface-panel rounded-lg px-6 py-8 sm:px-10">
+        <div className="surface-panel min-w-0 rounded-lg px-6 py-8 sm:px-10">
           <div className="post-content">{mdxContent}</div>
         </div>
 

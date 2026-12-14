@@ -8,6 +8,13 @@ import { GET } from "@/app/images/posts/[name]/route";
 import { getAllCoverDefinitions, getCoverDefinition } from "@/lib/covers";
 
 describe("getCoverDefinition", () => {
+  it("uses the roller coaster scene for the Astra maintenance experiment", () => {
+    expect(getCoverDefinition("gpt-6-3-astra-project-maintenance.png")).toMatchObject({
+      title: "GPT-6.3 Astra 更会写代码了，它也更会维护项目了吗？",
+      theme: "roller-coaster",
+    });
+  });
+
   it("maps the blog foundation cover to its warm architecture theme", () => {
     expect(getCoverDefinition("blog-foundation.png")).toMatchObject({
       name: "blog-foundation.png",
