@@ -22,6 +22,14 @@
 - **WHEN** 用户搜索公开笔记中的词语
 - **THEN** 结果指向 `/notes/...`，并标记为笔记类型
 
+## Requirement: search filters by content type
+
+`/search` 默认选择“全部”，可用键盘或触摸切换至“文章”或“笔记”。切换类型保留关键词，清空关键词保留类型。空白查询按原顺序显示当前类型的前六条内容。有关键词时按原相关度顺序显示当前类型的全部匹配项。无结果时提示当前类型下暂无内容或关键词未匹配。
+
+## Requirement: search state is shareable and restorable
+
+`/search` 通过 `q` 和 `type` 恢复搜索条件。`type` 接受 `all`、`post`、`note`，未知值按全部处理，空白关键词视为空，重复参数取首值。输入替换当前历史记录，切换类型及点击“清空条件”新增记录。刷新、前进和后退从地址恢复结果。清空条件仅移除 `q` 和 `type`，保留无关参数和锚点。
+
 ## Requirement: Sitemap lists public routes only
 
 Sitemap MUST 包含公开文章、公开笔记、分类和标签路由；草稿、unlisted 文章和本地笔记 MUST 被排除。
@@ -44,5 +52,6 @@ Sitemap MUST 包含公开文章、公开笔记、分类和标签路由；草稿�
 
 - `app/archives/page.tsx`、`tests/archives.test.tsx`
 - `lib/notes.ts`、`lib/posts.ts`、`lib/search.ts`
+- `components/search/search-panel.tsx`、`components/search/use-search-state.ts`、`tests/search-panel.test.tsx`
 - `app/notes/[...slug]/page.tsx`、`app/sitemap.ts`
 - `tests/notes.test.ts`、`tests/search.test.ts`、`tests/routes-metadata.test.tsx`、`tests/unlisted-posts.test.ts`
