@@ -1,0 +1,4 @@
+interface:
+  display_name: "技术深度文章创作"
+  short_description: "为栈间笔记研究技术选题、访谈作者、设计实验、撰写和审校深度文章"
+  default_prompt: "使用 $write-deep-tech-article 围绕我的技术主题核查资料并推荐有原创空间的选题，先不写正文。"

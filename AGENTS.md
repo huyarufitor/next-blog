@@ -18,6 +18,7 @@
 
 ## Skill 路由
 
+- 技术深度文章的研究、选题、访谈、实验设计、写作或审稿使用 `.agents/skills/write-deep-tech-article`，可按需单独执行其中一个环节。
 - 新建、编辑、审核或发布文章与笔记时，使用 `.agents/skills/publish-blog-content`。
 - 盘点、分类或迁移旧 VuePress 内容时，使用 `.agents/skills/migrate-vuepress-content`。
 - 修改 Skill 时，遵循系统 Skill 创建流程并运行 Skill 校验器。
