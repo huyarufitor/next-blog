@@ -11,6 +11,7 @@ export const metadata = createPageMetadata({
 
 export default async function ArchivesPage() {
   const archives = await getArchiveGroups();
+  const totalPosts = archives.reduce((sum, group) => sum + group.posts.length, 0);
 
   return (
     <div className="mx-auto max-w-4xl space-y-10">
@@ -19,13 +20,22 @@ export default async function ArchivesPage() {
         <h1 className="text-5xl font-semibold text-strong">
           按年份回看每一篇文章。
         </h1>
+        <p className="text-lg leading-8 text-muted">共 {totalPosts} 篇文章</p>
       </header>
 
       <div className="space-y-8">
+        {totalPosts === 0 && (
+          <p className="rounded-lg border border-dashed border-border p-6 text-sm text-muted">
+            这里还没有文章，欢迎过段时间再来看看。
+          </p>
+        )}
         {archives.map((group) => (
           <section key={group.year} className="surface-panel rounded-lg p-8">
-            <h2 className="text-3xl font-semibold text-strong">
+            <h2 className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-3xl font-semibold text-strong">
               {group.year}
+              <span className="whitespace-nowrap text-sm font-normal text-muted">
+                {group.posts.length} 篇
+              </span>
             </h2>
             <div className="mt-6 space-y-4">
               {group.posts.map((post) => (
