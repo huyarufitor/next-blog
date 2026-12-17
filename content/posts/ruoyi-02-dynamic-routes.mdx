@@ -1,0 +1,93 @@
+---
+title: "从登录到首页，Vue3 动态路由是如何生成的"
+date: "2026-12-17"
+summary: "对照登录后进入首页和刷新用户管理页两种情况，追踪菜单树如何变成 Vue Router 记录，以及并发导航如何共享初始化、各自保留目标。"
+category: "技术实践"
+tags:
+  - "ruoyi"
+  - "Vue 3"
+  - "Vue Router"
+  - "Pinia"
+  - "权限管理"
+cover: "/images/posts/ruoyi-02-dynamic-routes.png"
+draft: false
+unlisted: false
+---
+
+[系列导读](/posts/ruoyi-00-overview) · 第 02 篇 / 共 10 篇
+
+运营部的林舟登录后能打开首页，点侧栏也能进用户管理。假设他在 `/system/user?page=2#list` 按下刷新键，你在全局守卫第一行打了断点，发现 `to.matched` 里竟然有一条指向 404 页的记录。该先去查角色授权吗？
+
+**守卫拿到的 `to` 记录了这次导航开始时匹配到的页面。** 在这个版本的芋道 Vue3 管理端，首页和用户管理页进入路由表的时间不同。把两次导航放到一起看，就能解释为什么刷新时即使权限齐全，也可能先匹配到 404。
+
+## 登录后，首页在等什么
+
+普通账号登录成功后，[登录表单](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/Login/components/LoginForm.vue#L279-L289)保存令牌，没有回跳地址就跳到 `/`。[Router 创建时装入的静态路由](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/router/index.ts#L11-L17)已经包含 [首页配置](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/router/modules/remaining.ts#L54-L73)。根路径重定向到 `/index`，外层渲染 `Layout`，里面的 `Index` 加载首页组件。即使把后端返回的菜单树换成空数组，首页这条记录也还在。
+
+可首页要显示林舟的侧栏，只有静态记录还不够。进入 [全局前置守卫](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/permission.ts#L126-L162)后，字典可以在后台加载，当前导航则要等 `bootstrap` 完成。它先取用户信息，再生成并注册菜单路由。这里说的首次导航，指应用启动或登录后第一次需要这批数据的导航。登录页本身已经可以先打开。
+
+如果林舟还没登录就直接打开用户管理页，[守卫会把完整目标编码进登录页的 `redirect`](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/permission.ts#L183-L189)。登录成功后，表单就有了比 `/` 更具体的去处。接下来看看这条地址怎样获得对应的组件。
+
+## Java 返回的菜单怎样变成页面
+
+前端的 [`getInfo()`](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/api/login/index.ts#L78-L86) 请求 `/system/auth/get-permission-info`。跟到 Java 的 [AuthController](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/controller/admin/auth/AuthController.java#L105-L130)，可以看到它先找林舟的角色，只拿启用角色的 ID 去查菜单，再过滤停用菜单。返回值里的 `permissions` 和 `menus` 来自同一份列表，内容却有差别。
+
+关键在[组装响应的顺序](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/controller/admin/auth/AuthController.java#L225-L275)。Java 先收集权限标识，再调用 `buildMenuTree` 移除按钮、按 `sort` 排序。它用菜单 ID 建一张表，再拿每个节点的 `parentId` 找父节点，把自己挂到父节点的 `children` 里，最后只返回根节点。这样，查询按钮的权限标识可以留在 `permissions` 里，侧栏却不会多出一个查询页面。若只给了子菜单，父节点在表里找不到，子菜单也进不了最终返回的树。
+
+假设接口返回一个路径为 `/system` 的顶级目录，下面有一条用户管理菜单。沿着 [`generateRoute` 的字段转换](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/utils/routerHelper.ts#L136-L180)手算一次，就能看出三个容易混淆的名字各自用在哪里。
+
+| 菜单字段与示例值 | 生成的路由记录或用途 |
+| --- | --- |
+| `path` 为 `user` | 相对路径接在父路径下，得到 `/system/user` |
+| `name` 为「用户管理」 | 写入 `meta.title`，用于展示 |
+| `componentName` 为 `SystemUser` | 作为路由 `name`，缺省时由路径推导 |
+| `component` 为 `system/user/index` | 查找 `src/views/system/user/index.vue` 对应的加载函数 |
+| `visible` 和 `keepAlive` 都为 `true` | `meta.hidden` 和 `meta.noCache` 都为 `false` |
+
+[顶级目录使用 `Layout`，下级目录用路由出口占位](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/utils/routerHelper.ts#L201-L206)。递归走到[普通页面](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/utils/routerHelper.ts#L230-L236)时，前端从 [`import.meta.glob` 收集的视图模块](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/utils/routerHelper.ts#L15-L40)中查找组件，优先匹配完整路径，未命中再尝试包含匹配。后端只需提供字符串，实际能加载哪些页面取决于前端构建时收进了哪些文件。
+
+菜单树是怎样传给 `generateRoute` 的？[用户 Store](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/store/modules/user.ts#L63-L87) 把 `userInfo.menus` 写到 `ROLE_ROUTERS`，随后 [权限 Store](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/store/modules/permission.ts#L24-L67) 读出这棵树，调用上面的转换函数。生成的记录分两路使用。
+
+- `routers` 合并静态和动态记录，保留菜单层级，供侧栏渲染。
+- `addRouters` 在动态记录后补上兜底页。取 `getAddRouters` 时复制记录，把[超过两层的嵌套整理到二级](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/utils/routerHelper.ts#L396-L440)，再交给守卫逐条调用 [`router.addRoute`](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/permission.ts#L77-L92)。
+
+所以排查三级菜单时，侧栏的层数和 `to.matched` 的长度可以不同。要确认一个地址最终打开哪个页面，可以检查 `router.resolve(地址).matched` 的末项。
+
+## 刷新时，为什么要再走一次守卫
+
+假设浏览器刷新后已经拿到应用入口，登录令牌仍有效。页面重建了 Router 和 Pinia，之前执行过的 `addRoute` 不会随令牌一起恢复。[用户状态初值](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/store/modules/user.ts#L36-L46)里的 `isSetUser` 又是 `false`。即使有 `USER` 缓存，前面的 `setUserInfoAction` 仍会请求最新信息。请求失败且会话仍有效时，旧缓存才有机会派上用场，因此看见菜单也不能证明刚刚拉取成功。若没有缓存，请求又失败，当前会话的[初始化会清理登录信息并返回 `failed`](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/permission.ts#L60-L76)，守卫会安排回到登录页。
+
+刷新时，[应用先等 `router.isReady()`，再挂载页面](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/main.ts#L67-L80)。因此，断点里看到兜底记录，不代表用户会看到 404 页面。
+
+沿着 `/system/user?page=2#list` 看三个时点。以下是按源码推演的断点预期，假设菜单字段与上表一致，页面组件能正常加载。
+
+| 断点 | 观察对象 | 预期 |
+| --- | --- | --- |
+| 第一次进入 `beforeEach` | `to.matched` 末项的 `path` | 静态表里只有[兜底规则](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/router/modules/remaining.ts#L329-L338)能接住该地址，得到 `/:pathMatch(.*)*` |
+| 本批 `addRoute` 全部完成后 | 同时看 `to` 和 `router.resolve(to.fullPath)` | 旧 `to` 仍指向兜底记录，新解析结果的 `name` 是 `SystemUser` |
+| 重新进入 `beforeEach` | 新 `to` 的 `name`、`query.page`、`hash` | 分别为 `SystemUser`、`'2'`、`#list`，初始化已结束，直接放行 |
+
+第二行解释了为什么单独调用 `next()` 不够。守卫优先取 `from.query.redirect` 中以单个 `/` 开头的字符串，否则用 `to.fullPath`。注册完成后，它[重新解析地址](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/permission.ts#L162-L180)，只取 `path`、`query`、`hash`，加上 `replace: true` 保存为待跳转目标。这就避开了旧匹配留下的路由名和通配参数，也无需手动拆分查询串。等到 `beforeResolve` 返回这个目标，Router 才会发起表格最后一行的导航。
+
+## 两次导航一起等，最后谁跳转
+
+设想刷新期间又有一段代码发起导航 B，目标为 `/index`。原本去用户管理页的导航 A 还在等初始化。假设两次导航都没有额外的 `redirect`，可以分别追踪它们共享的任务和各自的目标。
+
+**共享任务有一个容易漏掉的时间窗口。** `setUserInfoAction` 已把 `isSetUser` 写成 `true`，`addRoute` 却还没执行完。此时若 B 只检查用户标记，就会提前放行。所以[守卫还检查当前会话有没有进行中的 `bootstrapTask`](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/permission.ts#L144-L162)。有就等同一个 Promise，用户信息、路由生成和注册只走一遍。任务结束时还会核对 Promise 身份，防止旧任务清空新任务。
+
+**跳转目标则按导航分开保存。** [WeakMap 用每次导航的 `to` 对象作键](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/router/bootstrapTarget.ts#L8-L32)。A、B 等完各自登记目标，再调用 `next()`，给 Vue Router 留出检查导航是否已被取代的机会。如果 A 醒来就直接 `next(目标)`，它可能再次发起跳转，把 B 挤掉。按这里的[延后跳转逻辑](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/permission.ts#L192-L198)，A 被取消，只有 B 走到 `beforeResolve`，取走并删除自己的目标，重新匹配 `/index`。新导航没有待取目标，因此不会循环跳转。
+
+如果等待期间林舟登出，[`clearSession` 会递增 `sessionEpoch` 并重置菜单和路由](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/store/modules/user.ts#L111-L122)。新会话可另起任务。旧请求回来发现代号已变，就按 `stale` 处理，不能把林舟的菜单写给下一位用户。若旧导航仍未被取代，原目标会重新交给当前会话判断。
+
+## 用两处改动检验边界
+
+可以在纸上把示例菜单改两次，每次只变一个字段。
+
+1. 把 `componentName` 改成静态首页已占用的 `Index`。[注册前的预检](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/permission.ts#L39-L54)会在临时匹配器试装整批记录，并检查输入记录与静态路由是否同名。预期这批记录无法写入正式 Router。守卫随后[清理当前会话的状态](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/permission.ts#L93-L105)，转向带回跳地址的登录页。如果这次导航进入了新的路由记录，[`beforeEnter` 会提前取走失败目标](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/router/bootstrapTarget.ts#L34-L51)，避免原页面懒加载出错挡住回跳。没有新记录时则由 `beforeResolve` 处理。
+2. 恢复 `SystemUser`，只把 `component` 改成一个在模块表中连包含匹配都找不到的路径。[查找函数](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/utils/routerHelper.ts#L100-L119)会记录错误并返回 `undefined`。这一步不会主动抛错，所以登录成功、路由名存在，仍然可能没有页面组件可渲染。
+
+最后，如果林舟看得到用户管理页，却拿不到列表数据，就该把断点移到接口。[侧栏按 `meta.hidden` 过滤入口](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/layout/components/Menu/src/components/useRenderMenuItem.tsx#L11-L18)，而 [Java 用户分页接口](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/controller/admin/user/UserController.java#L104-L110) 还会通过 `@PreAuthorize` 检查 `system:user:query`。菜单可见、地址可匹配、接口允许查询，分别有各自的判断依据。
+
+---
+
+[← 第 01 篇 · 一次用户查询](/posts/ruoyi-01-architecture)　·　[回到目录](/posts/ruoyi-00-overview)　·　[第 03 篇 · 并发与重试 →](/posts/ruoyi-03-token-refresh)

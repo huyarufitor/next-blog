@@ -1,0 +1,97 @@
+---
+title: "从一次用户新增请求理解 Spring Boot 分层架构"
+date: "2026-12-17"
+summary: "跟着林舟的开户请求，看 Spring Boot 如何校验参数、在同一事务中保存用户和岗位关系，并将错误传回 Vue 弹窗。"
+category: "技术实践"
+tags:
+  - "ruoyi"
+  - "Spring Boot"
+  - "Vue 3"
+  - "参数校验"
+  - "事务"
+cover: "/images/posts/ruoyi-08-create-user.png"
+draft: false
+unlisted: false
+---
+
+[系列导读](/posts/ruoyi-00-overview) · 第 08 篇 / 共 10 篇
+
+在用户管理里给运营部的林舟开账号，勾选两个岗位，点确定。假设调试器停在 `userMapper.insert(user)` 的下一行，`user.getId()` 已经有值了。此时能告诉同事“账号建好了”吗？如果接下来写岗位失败，刷新列表还能找到林舟吗？
+
+先留着这个断点，回到 Vue 弹窗看看这次提交带了哪些字段。下文用虚构的账号 `linzhou`、部门编号 `12` 和岗位编号 `31`、`42` 推演，结论来自两个固定版本的源码静态阅读。
+
+## 同样叫 VO，前后端各自约束了什么
+
+[岗位多选框](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/system/user/UserForm.vue#L72-L81)把选项的 `item.id` 放进 `formData.postIds`。翻到[表单初始值](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/system/user/UserForm.vue#L116-L133)，除了 `postIds`，还能看到 `roleIds`、`status` 和 `password`。这些字段会一起保存吗？
+
+[提交函数](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/system/user/UserForm.vue#L175-L199)先做表单校验，再用 `as unknown as UserApi.UserVO` 把对象传给 [createUser](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/api/system/user/index.ts#L54-L57)，发起 `POST /system/user/create`。[TypeScript 的 UserVO](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/api/system/user/index.ts#L3-L19)要求有 `id`，却没声明 `password`。新增时表单的 `id` 恰好是 `undefined`，还要填写密码。双重类型断言让编译器接受这次调用，运行时既不会补出编号，也不会删掉密码。
+
+后端入口在 [UserController](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/controller/admin/user/UserController.java#L43-L68)。`@PreAuthorize` 要求操作者有 `system:user:create` 权限。`@RequestBody` 指定用请求体构造 Java 参数，`@Valid` 触发对参数的校验。这里的请求 VO 是 `UserSaveReqVO`，新增和编辑共用它。
+
+对照[请求字段](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/controller/admin/user/vo/user/UserSaveReqVO.java#L19-L48)和[密码校验方法](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/controller/admin/user/vo/user/UserSaveReqVO.java#L70-L81)，可以逐项推演后端收到数据后的行为。
+
+| 字段 | 新增时后端如何处理 |
+| --- | --- |
+| `username` | 要求非空白，且由 4 到 30 个英文字母或数字组成。`lin_zhou` 能通过前端的必填检查，却过不了这里的正则。 |
+| `password` | 长度限制为 4 到 16。`@AssertTrue` 还会检查 `isPasswordValid()` 的返回值，正常新增时 `id` 为空，要求提供非空密码。 |
+| `postIds` | Java 用 `Set<Long>` 接收岗位编号。假设输入是 `[31, 42, 31]`，集合里只剩两个不同编号。 |
+
+密码校验方法判断的是 `id` 是否为空。到底执行新增还是编辑，由请求命中的 Controller 方法决定。读这种共用 VO 时，要把字段校验的条件和路由分开看。
+
+## 列表里搜不到账号，为什么还会重名
+
+假设操作者只能看到运营部，另一个部门已经用了 `linzhou`。表单格式完全合法，用户列表也搜不到这个名字。要判断能否新增，得看 Service 查询时能看到哪些记录。
+
+[AdminUserServiceImpl.createUser](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/user/AdminUserServiceImpl.java#L101-L130)先通过租户回调检查账号额度。[租户功能关闭时](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/tenant/TenantServiceImpl.java#L297-L306)，这个回调会跳过。随后 Service 把 `null` 作为用户编号传给新增和编辑共用的校验方法，表示本次没有需要排除的本人记录。
+
+[这段校验](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/user/AdminUserServiceImpl.java#L480-L528)用 `DataPermissionUtils.executeIgnore` 暂时忽略数据权限过滤，依次检查账号、手机号、邮箱，再校验部门和岗位。这样，同一租户内被部门可见范围挡住的用户，仍有机会被查重逻辑找到。
+
+看看 [AdminUserMapper.selectByUsername](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/dal/mysql/user/AdminUserMapper.java#L18-L31) 就能分清两层的职责。Mapper 负责按账号查记录。拿到记录后，Service 才知道该怎么判定。编辑时查到自己可以继续，新增时只要查到同名记录就抛出 `USER_USERNAME_EXISTS`。到这一步还没有插入用户。
+
+## 拿到用户编号之后，还欠两条岗位关系
+
+现在假设 `linzhou` 尚未被占用，部门和两个岗位都已启用。Service 把请求 VO 转成 `AdminUserDO`。DO 是映射数据库表的 Java 对象。Service 主动将状态设为启用，把密码替换为编码结果，再交给 `userMapper.insert`。即使表单里有 `status`，这里也能看到最终状态由谁决定。
+
+假设插入后得到编号 `8001`，跟着 [createUser 的两次写入](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/user/AdminUserServiceImpl.java#L116-L129) 手算，忽略无关列，数据会是这样。
+
+| 目标表 | 本次准备写入的内容 |
+| --- | --- |
+| `system_users` | 一行用户，编号 `8001`，部门 `12`，岗位集合含 `31` 和 `42` |
+| `system_user_post` | 两行关系，分别是 `(8001, 31)` 和 `(8001, 42)` |
+| `system_user_role` | 这次新增没有写入角色关系 |
+
+为什么岗位出现了两次？[AdminUserDO](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/dal/dataobject/user/AdminUserDO.java#L22-L61) 用 `JacksonTypeHandler` 把岗位集合映射到用户表字段。反过来，要找出岗位 `31` 有哪些人，[getUserListByPostIds](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/user/AdminUserServiceImpl.java#L395-L405) 会先查关联表拿到用户编号，再批量查用户。假如只写用户表，按岗位找人这条路径就会漏掉林舟。
+
+这里还有一处容易误导人的注释。[UserPostDO](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/dal/dataobject/dept/UserPostDO.java#L15-L36) 把 `postId` 标成了“角色 ID”，但同一处引用指向 `PostDO`，表名也是 `system_user_post`。沿着写入参数往回找，`postId` 正来自刚才的岗位集合。
+
+再看表单里那个 `roleIds`。`UserSaveReqVO` 没声明这个字段，`createUser` 也没有调用角色分配方法。[分配角色弹窗](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/system/user/UserAssignRoleForm.vue#L65-L83)单独提交 `userId` 和 `roleIds`，[PermissionController](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/controller/admin/permission/PermissionController.java#L69-L75) 还会检查 `system:permission:assign-user-role` 权限。[权限服务](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/permission/PermissionServiceImpl.java#L201-L220) 比较新旧角色集合，按差集增删[用户角色关系](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/dal/dataobject/permission/UserRoleDO.java#L14-L31)。创建成功后再分配角色，即使第二次请求失败，第一次已提交的用户也会保留。
+
+## 哪一种失败才能验证回滚
+
+回到开头的断点。`createUser` 上的 `@Transactional(rollbackFor = Exception.class)` 把用户插入和岗位关联写入放在同一个事务方法里。第一步得到的编号供第二步组装关系使用。**拿到编号时，事务还没提交。**
+
+为什么事务放在 Service 上？如果每个 Mapper 各自提交，第二次写入出错时，第一次写入可能已经生效。这里由 Service 把两次操作放到一起。在 Spring 事务代理生效、这次调用开启新事务的前提下，方法正常返回后代理才尝试提交，提交成功后 Controller 才拿到返回值。符合回滚规则的异常传出方法时，代理先处理回滚，异常再继续向 Web 层传播。
+
+可以在纸上做一组对照。固定其他输入，每次都从账号尚未创建的状态开始，分别预测能否到达 `userMapper.insert` 之后的断点，以及请求结束后能否查到用户。
+
+| 改变一个条件 | 能到断点吗 | 预期结果 |
+| --- | --- | --- |
+| 两个岗位都有效，写入和提交成功 | 能 | 新增一名用户和两条岗位关系 |
+| 打开弹窗后，岗位 `42` 被停用 | 不能 | [岗位校验](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/dept/PostServiceImpl.java#L140-L157) 抛出 `POST_NOT_ENABLE`，尚未执行插入 |
+| 两个岗位都有效，但 `userPostMapper.insertBatch` 抛出异常并传出 Service | 能 | 在事务生效且两次写入参与同一事务的前提下，本次用户和岗位写入一起回滚 |
+
+后两种情形都查不到林舟。只有最后一种能检验已经执行的写入能否撤销。若在独立测试环境复核，应等请求结束后用另一个事务查询两张表。若发现用户留下了、关系没留下，就要核对异常有没有被捕获后吞掉，以及两个 Mapper 是否参与同一事务。
+
+## 为什么失败后弹窗还在
+
+成功时 Controller 把编号包装成 `CommonResult<Long>`，[成功响应](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-common/src/main/java/cn/iocoder/yudao/framework/common/pojo/CommonResult.java#L72-L78) 把 `8001` 放在 `data` 里。前端的 [post 封装](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/config/axios/index.ts#L36-L39) 取出这个值。弹窗只等待调用成功，随后提示、关闭并发出 `success` 事件，没有继续用这个编号分配角色。
+
+把账号改成 `lin_zhou`，请求参数校验失败，[全局异常处理器](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-web/src/main/java/cn/iocoder/yudao/framework/web/core/handler/GlobalExceptionHandler.java#L155-L175) 从校验错误中取一条消息构造 `BAD_REQUEST` 响应。换成格式正确但已占用的 `linzhou`，这次进入了 Service，[业务异常处理分支](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-web/src/main/java/cn/iocoder/yudao/framework/web/core/handler/GlobalExceptionHandler.java#L322-L345) 把查重异常的错误码和消息放进响应。两条路径都绕过了 Controller 里的 `success(id)`。
+
+回到浏览器，[Axios 响应拦截器](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/config/axios/service.ts#L260-L273) 对这类普通业务错误在非静默模式下弹出通知，随后拒绝 Promise。于是 `await UserApi.createUser(data)` 后面的成功提示、关闭弹窗和 `emit('success')` 都被跳过，`finally` 仍会解除加载状态，林舟的资料还留在表单里。
+
+下次看到弹窗没关，先看网络面板里有没有新增请求，再看响应体里的 `code` 和 `msg`。如果要判断有没有发生回滚，还得追到第一次写入之后的断点。仅凭弹窗留在原地，分不清请求被参数校验拦下，还是数据库已经执行过插入。
+
+---
+
+[← 第 07 篇 · 部门数据范围](/posts/ruoyi-07-data-permission)　·　[回到目录](/posts/ruoyi-00-overview)　·　[第 09 篇 · 元数据与模板 →](/posts/ruoyi-09-codegen)

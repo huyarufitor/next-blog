@@ -1,0 +1,98 @@
+---
+title: "SaaS 多租户系统如何实现数据隔离"
+date: "2026-12-17"
+summary: "跟随用户管理的一次分页查询，追踪租户编号如何经过身份校验、进入 SQL 并在请求结束时清理，分清租户隔离与部门数据权限。"
+category: "技术实践"
+tags:
+  - "ruoyi"
+  - "多租户"
+  - "数据权限"
+  - "Spring Security"
+  - "MyBatis-Plus"
+cover: "/images/posts/ruoyi-06-tenant.png"
+draft: false
+unlisted: false
+---
+
+[系列导读](/posts/ruoyi-00-overview) · 第 06 篇 / 共 10 篇
+
+林舟在运营部做用户管理。管理员把他的角色从「仅本部门」改成「全部数据」。两个客户共用一张用户表，林舟点开第一页，分页器显示的总数应该算进另一家公司的员工吗？
+
+先翻到 [AdminUserMapper.selectPage](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/dal/mysql/user/AdminUserMapper.java#L33-L42)。这里按账号、手机号、状态和部门等条件查用户，读到排序那一行也找不到 `tenant_id`。如果只看这个方法，很难回答刚才的问题。我们得追踪两件事，谁决定当前租户，以及分页统计时 SQL 里还剩哪些限制。
+
+以下根据 `yudao-ui-admin-vue3` 和 `ruoyi-vue-pro` 的链接版本静态推演。假设前后端都开启多租户，用户表受租户和部门规则管理，分页接口走常规校验。林舟属于租户 17，运营部编号为 8，有查询用户的权限。先不选部门，也不切换租户。文中的编号和人数均为虚构。
+
+## 从 Vue 的查询参数追到 Java 的当前线程
+
+[用户管理页](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/system/user/index.vue#L244-L254)把 `queryParams` 交给 [getUserPage](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/api/system/user/index.ts#L39-L42)，向 `/system/user/page` 发起 GET 请求，再把响应中的 `list` 和 `total` 分别交给表格和分页器。你在组件里搜不到租户参数，可以去看 [Axios 请求拦截器](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/config/axios/service.ts#L63-L91)。它在多租户开关开启且读到编号时，把 `17` 放进 `tenant-id` 请求头。
+
+后端有两个名字很像的过滤器。按项目的[过滤器顺序](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-common/src/main/java/cn/iocoder/yudao/framework/common/enums/WebFilterOrderEnum.java#L22-L30)，先执行租户上下文过滤器（−104），中间经过 Spring Security（默认 −100），再到租户安全过滤器（−99）。把认证放在两者之间，后一个过滤器就能拿到两份来源不同的编号。
+
+[外层过滤器](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-tenant/src/main/java/cn/iocoder/yudao/framework/tenant/core/web/TenantContextWebFilter.java#L21-L35)解析请求头，把非空编号写进 `TenantContextHolder`，再调用 `chain.doFilter` 让下游继续处理。这里的 [Holder](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-tenant/src/main/java/cn/iocoder/yudao/framework/tenant/core/context/TenantContextHolder.java#L13-L30) 用两个 `TransmittableThreadLocal` 分别保存租户编号和忽略标记。在这条同步调用链里，后面的 Java 方法可以直接读取当前线程的值，省去了给每个方法都加一个 `tenantId` 参数。
+
+此时的 17 仍然来自浏览器。走正常令牌认证时，[认证过滤器](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-security/src/main/java/cn/iocoder/yudao/framework/security/core/filter/TokenAuthenticationFilter.java#L81-L98)从校验结果构造 `LoginUser`，把结果中的租户编号写进登录身份。即使两个值碰巧相同，也要保留各自的来源，服务端才有依据判断这次请求能否继续。
+
+## 漏传和传错，分别会走到哪里
+
+假设认证已经成功，`LoginUser.tenantId` 固定为 17。沿着[租户安全过滤器](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-tenant/src/main/java/cn/iocoder/yudao/framework/tenant/core/security/TenantSecurityWebFilter.java#L67-L110)逐行手算，观察它调用下游之前做了什么。
+
+| `tenant-id` 请求头 | 进入安全过滤器时的上下文 | 处理结果 |
+| --- | --- | --- |
+| `17` | 17 | 两个编号相同，继续校验租户 17 |
+| 未提供 | 空 | 用登录身份补回 17，再校验租户 17 |
+| `29` | 29 | 写回 `FORBIDDEN` 业务错误并返回，用户分页方法不会执行 |
+
+所以「漏传一定报错」这个猜测在第二行就能被推翻。普通接口走到补齐之后仍然没有租户编号，才会进入 `BAD_REQUEST` 分支。这里的错误指响应体中的业务码，不能单凭这段代码断言 HTTP 状态码。
+
+编号一致也可能被拒绝。[租户服务](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/tenant/TenantServiceImpl.java#L76-L88)会检查租户是否存在、是否禁用、是否到期。[框架层](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-tenant/src/main/java/cn/iocoder/yudao/framework/tenant/core/service/TenantFrameworkServiceImpl.java#L40-L71)按编号缓存校验结果，连业务异常也会缓存。调试时看到过滤器调用了 `validTenant`，底层查询租户表的断点却没命中，可以先看缓存是否命中。
+
+## 为什么分页总数也要受限制
+
+租户校验通过后，[控制器](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/controller/admin/user/UserController.java#L104-L118)在普通访问下检查 `system:user:query`，随后调用用户服务。[服务层](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/user/AdminUserServiceImpl.java#L367-L380)把筛选条件交给开头的 Mapper。到这里仍然没有人手写 `tenant_id = 17`。
+
+关键在 [MyBatis-Plus 插件注册](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-tenant/src/main/java/cn/iocoder/yudao/framework/tenant/config/YudaoTenantAutoConfiguration.java#L72-L82)。项目把 `TenantLineInnerInterceptor` 放在分页插件之前，并交给它一个 `TenantDatabaseInterceptor`。后者实现的是 `TenantLineHandler`，负责回答两个问题。
+
+1. **这张表需要过滤吗？** [AdminUserDO](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/dal/dataobject/user/AdminUserDO.java#L22-L28) 映射到 `system_users`，继承 `TenantBaseDO`。没有开启忽略标记、表也没列入忽略清单时，[实体判断逻辑](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-tenant/src/main/java/cn/iocoder/yudao/framework/tenant/core/db/TenantDatabaseInterceptor.java#L68-L87)会对它启用租户过滤。反过来，如果查不到表的映射元数据，这段逻辑会跳过该表。新表即使建了 `tenant_id` 列，也要核对映射。
+2. **过滤用哪个值？** [处理器](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-tenant/src/main/java/cn/iocoder/yudao/framework/tenant/core/db/TenantDatabaseInterceptor.java#L31-L61)调用 `getRequiredTenantId()`，把 17 转成 SQL 数值表达式。走到这里仍取不到编号，[Holder 会抛出异常](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-tenant/src/main/java/cn/iocoder/yudao/framework/tenant/core/context/TenantContextHolder.java#L32-L44)。这和前一步判定整张表无需过滤是两条不同路径。
+
+假设林舟此时只能看运营部。下面用两条简化 SQL 表示预期查询范围，省略逻辑删除等无关条件，未采集运行日志。
+
+```sql
+SELECT COUNT(*) FROM system_users
+WHERE tenant_id = 17 AND dept_id IN (8);
+
+SELECT id, dept_id FROM system_users
+WHERE tenant_id = 17 AND dept_id IN (8)
+ORDER BY id DESC LIMIT 10;
+```
+
+如果先数完整张表，等拿到十行再用 Vue 过滤，`total` 就会包括别家的人数。一旦排序靠前的用户都来自别家，第一页甚至可能空白。把限制放在分页之前，计数和取页才能针对同一批可见用户。
+
+## 两个部门条件，删掉一个会怎样
+
+页面上的部门树控制「想查谁」。选中一个部门，[服务会把该部门及子部门](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/user/AdminUserServiceImpl.java#L463-L470)交给 Mapper。清空选择后，这项筛选随之消失。
+
+角色的数据范围控制「能看谁」。系统给用户表[登记了部门列和本人列](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/framework/datapermission/config/DataPermissionConfiguration.java#L17-L26)，其中本人列用用户主键 `id`。[部门规则](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-data-permission/src/main/java/cn/iocoder/yudao/framework/datapermission/core/rule/dept/DeptDataPermissionRule.java#L116-L145)可以把可见部门与本人条件用 `OR` 组合。若两者都适用，整个括号仍要和租户条件取交集。角色获得「全部数据」时，这条规则直接返回 `null`，租户插件仍然照常工作。
+
+现在可以回答开头的问题了。假设租户 17 有运营部 3 人、研发部 5 人，租户 29 另有 4 人，所有人都符合其余查询条件。清空部门筛选后，林舟从「仅本部门」改成「全部数据」，预期 `total` 从 3 变成 8。若得到 12，应该检查实际计数 SQL 有没有租户条件。只看部门树或列表第一行都无法判定隔离是否生效。
+
+## 切换后要恢复，请求结束要清空
+
+再看一次经授权的跨租户访问。假设接口允许切换，登录租户仍是 17，额外的 `visit-tenant-id` 指向 29。前面的安全过滤器核对的是 17。随后 [MVC 拦截器](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-tenant/src/main/java/cn/iocoder/yudao/framework/tenant/core/web/TenantVisitContextInterceptor.java#L23-L63)检查 `system:tenant:visit` 权限，通过后记录访问目标，并把当前上下文切到 29。
+
+这里有个容易漏掉的例外。当[访问租户与登录租户不同](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-security/src/main/java/cn/iocoder/yudao/framework/security/core/util/SecurityFrameworkUtils.java#L148-L158)时，[数据权限处理器](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-data-permission/src/main/java/cn/iocoder/yudao/framework/datapermission/core/db/DataPermissionRuleHandler.java#L30-L45)会直接返回空条件。因此不能把林舟在租户 17 的运营部范围照搬到租户 29。租户插件仍从当前上下文取值，受管用户表的租户条件随之变成 `tenant_id = 29`。
+
+可以沿同一条请求线程设置四个断点，依次观察 `TenantContextHolder.getTenantId()` 的预期值。
+
+| 观察位置 | 预期值 | 原因 |
+| --- | --- | --- |
+| 租户安全过滤器校验通过后 | 17 | 登录身份与普通租户头一致 |
+| 用户分页查询构造租户表达式时 | 29 | MVC 拦截器已完成授权切换 |
+| `afterCompletion` 恢复后 | 17 | 退出临时访问范围，外层仍在处理原请求 |
+| 外层过滤器 `finally` 执行 `clear()` 后 | 空 | 本次请求结束，线程可以复用 |
+
+最后把练习换成登录租户为 17、普通租户头为 29 的请求。它会提前返回，根本走不到 MVC 的恢复步骤，但外层 `chain.doFilter` 仍会退出，`finally` 依然执行。[清理方法](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-tenant/src/main/java/cn/iocoder/yudao/framework/tenant/core/context/TenantContextHolder.java#L59-L66)同时移除编号和忽略标记。为什么连标记也要清？回看租户安全过滤器的第 103 至 107 行，允许忽略租户的 URL 在上下文没有编号时会设置 `ignore = true`。假如只清编号，下一次复用线程时，残留的标记可能让处理器跳过整张表。排查这类问题时，在最后一个断点再读一次 `isIgnore()`，预期为 `false`。这组断点只覆盖当前同步请求，异步任务还需单独检查执行线程上的上下文。
+
+---
+
+[← 第 05 篇 · 按钮与接口](/posts/ruoyi-05-button-authorization)　·　[回到目录](/posts/ruoyi-00-overview)　·　[第 07 篇 · 部门数据范围 →](/posts/ruoyi-07-data-permission)

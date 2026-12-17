@@ -4,6 +4,7 @@ import { ImageResponse } from "next/og";
 import { getCoverDefinition, type CoverTheme } from "@/lib/covers";
 import { DeveloperWorkbench } from "@/lib/cover-artworks/developer-workbench";
 import { RollerCoaster } from "@/lib/cover-artworks/roller-coaster";
+import { RuoyiSeries } from "@/lib/cover-artworks/ruoyi-series";
 import { SpecLifecycle } from "@/lib/cover-artworks/spec-lifecycle";
 import { WorldTimeline } from "@/lib/cover-artworks/world-timeline";
 
@@ -1840,7 +1841,11 @@ function renderTropicalJourney() {
   );
 }
 
-const coverRenderers: Record<CoverTheme, () => ReturnType<typeof panel>> = {
+const coverRenderers: Record<CoverTheme, (name: string) => ReturnType<typeof panel>> = {
+  "ruoyi-series": (name) => panel(
+    { display: "flex", width: "100%", height: "100%" },
+    createElement(RuoyiSeries, { name }),
+  ),
   "roller-coaster": () => panel(
     { display: "flex", width: "100%", height: "100%" },
     createElement(RollerCoaster),
@@ -1880,7 +1885,7 @@ export async function GET(
     return new Response("Not Found", { status: 404 });
   }
 
-  const artwork = coverRenderers[cover.theme]();
+  const artwork = coverRenderers[cover.theme](name);
 
   return new ImageResponse(artwork, {
     ...imageSize,

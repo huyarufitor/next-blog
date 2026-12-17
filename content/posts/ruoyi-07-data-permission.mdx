@@ -1,0 +1,108 @@
+---
+title: "MyBatis Plus 如何实现部门级数据权限"
+date: "2026-12-17"
+summary: "沿着用户分页查询追踪五种角色范围如何合并为 SQL 条件，解释自定义部门为何包含本部门，以及全部数据为何仍受租户限制。"
+category: "技术实践"
+tags:
+  - "ruoyi"
+  - "MyBatis Plus"
+  - "数据权限"
+  - "多租户"
+  - "Java"
+cover: "/images/posts/ruoyi-07-data-permission.png"
+draft: false
+unlisted: false
+---
+
+[系列导读](/posts/ruoyi-00-overview) · 第 07 篇 / 共 10 篇
+
+## 清空部门筛选，为什么两个人看到的总数还不同？
+
+假设林舟和同事在同一租户，都能打开用户管理。两人清空部门树的选中项，只查启用用户。浏览器里两份请求的查询参数完全相同，响应里的 `total` 却不同。林舟能看到运营部和协作部，同事还能看到运营部下属的内容组。
+
+先把注意力放在两个容易混淆的 `deptIds` 上。一个来自页面选择，回答“这次想查哪些部门”。另一个来自登录人的角色，回答“允许查哪些部门”。**清空部门树只会撤掉第一组条件。** 下面按 ruoyi-vue-pro 的后端源码静态推演，人物、编号和 SQL 都是示例。
+
+[用户分页入口](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/controller/admin/user/UserController.java#L104-L118)用 `system:user:query` 检查调用资格，随后把分页交给 Service。[查询部门的展开逻辑](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/user/AdminUserServiceImpl.java#L463-L470)会把选中部门和查到的下级放进集合，没选就返回空集。[Mapper](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/dal/mysql/user/AdminUserMapper.java#L33-L42) 把集合交给 [inIfPresent](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-mybatis/src/main/java/cn/iocoder/yudao/framework/mybatis/core/query/LambdaQueryWrapperX.java#L37-L42)，空集就不追加这段 `IN`。看到这里，前端同学在请求参数里能找到的部门条件已经解释完了。
+
+## 另一组部门编号从哪里来？
+
+MyBatis Plus 在执行 SQL 前给项目留了一个生成权限条件的入口。项目把 [DataPermissionInterceptor 放到分页插件之前](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-data-permission/src/main/java/cn/iocoder/yudao/framework/datapermission/config/YudaoDataPermissionAutoConfiguration.java#L29-L39)，这样分页统计和取数据都能基于受限的查询。若等 Vue 收到一页数据再过滤，就算把行隐藏了，响应里的总数也不会随之改变。
+
+拦截器调用的 [DataPermissionRuleHandler](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-data-permission/src/main/java/cn/iocoder/yudao/framework/datapermission/core/db/DataPermissionRuleHandler.java#L30-L62) 先取本次可用的规则，逐条检查当前表名是否在规则登记的集合中。匹配后才把表名和别名交给规则。仅给一张新表加上 `dept_id` 列，处理器还找不到它。
+
+[系统模块的三次登记](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/framework/datapermission/config/DataPermissionConfiguration.java#L17-L26)决定了“部门”和“本人”在两张表上各指什么。
+
+| 查询的表 | 部门条件用哪一列 | 本人条件用哪一列 |
+| --- | --- | --- |
+| 用户表 `system_users` | `dept_id`，用户所属部门 | `id`，用户自己的主键 |
+| 部门表 `system_dept` | `id`，部门自己的主键 | 未登记 |
+
+因此，在用户列表里筛出林舟本人，应该匹配用户主键。若拿创建人字段来比，就会找出他创建的账号，含义完全变了。
+
+对登录的后台用户，[部门规则](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-data-permission/src/main/java/cn/iocoder/yudao/framework/datapermission/core/rule/dept/DeptDataPermissionRule.java#L90-L119)先从 `LoginUser` 上下文取已经算好的范围，取不到才调用 `permissionApi.getDeptDataPermission`，再把结果存回上下文。这个结果可以理解成一个前端对象，[它的初始值](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-common/src/main/java/cn/iocoder/yudao/framework/common/biz/system/permission/dto/DeptDataPermissionRespDTO.java#L16-L33)是 `all = false`、`self = false`、`deptIds = 空集合`。
+
+## 两个角色怎样合并？
+
+设林舟的用户编号为 7，所在的运营部编号为 10，下属内容组为 11，另有一个平级的协作部 20。[权限服务](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/permission/PermissionServiceImpl.java#L250-L280)筛出启用角色，然后[遍历各角色的数据范围](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/permission/PermissionServiceImpl.java#L281-L325)。每轮都修改同一个结果对象，部门编号放进 `Set`，重复加入也只保留一份。
+
+| 角色范围 | 对林舟的结果对象做什么 |
+| --- | --- |
+| `DEPT_ONLY` 本部门 | 加入 10 |
+| `DEPT_AND_CHILD` 本部门及下级 | 加入下级 11，再加入 10 |
+| `DEPT_CUSTOM` 自定义 | 假设只勾选 20，加入 20 后还会补入 10 |
+| `SELF` 仅本人 | 把 `self` 设为 `true` |
+| `ALL` 全部数据 | 把 `all` 设为 `true`，生成条件时优先判断它 |
+
+给林舟分配两个角色。角色甲允许查询用户，范围为仅本人。角色乙只配置了协作部 20 的自定义范围。即使乙没有授予用户查询按钮，计算部门范围时也会遍历到它。[操作权限检查](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/permission/PermissionServiceImpl.java#L63-L84)判断有没有角色允许这次操作，计算数据范围的方法只接收用户编号，没有按这次命中的菜单再筛一遍角色。
+
+合并后 `all = false`，`self = true`，`deptIds = {10, 20}`。林舟因此能看到运营部其他人。内容组 11 仍在范围外，因为自定义分支只补本部门，没有展开下级。若同事在相同角色基础上多一个“本部门及下级”角色，就能解释开头的差异。
+
+## SQL 里的括号为什么重要？
+
+[部门规则构造表达式](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-data-permission/src/main/java/cn/iocoder/yudao/framework/datapermission/core/rule/dept/DeptDataPermissionRule.java#L127-L185)时，用 `InExpression` 表示部门集合，用 `EqualsTo` 表示本人。两项都有效时，用 `OrExpression` 连接并包上括号。可以把这些 Java 对象理解为 SQL 语法树的节点。处理器返回新增条件，原来的查询条件仍然保留。
+
+假设当前租户编号为 3，两个插件均生效。为看清列的归属，示意中给用户表取别名 `u`，省略逻辑删除、排序和分页，条件顺序不代表插件执行顺序。
+
+```sql
+-- 业务查询，只筛选状态
+SELECT u.id, u.dept_id FROM system_users u
+WHERE u.status = ?;
+
+-- 加入租户与部门数据权限后的等价查询
+SELECT u.id, u.dept_id FROM system_users u
+WHERE u.status = ?
+  AND u.tenant_id = 3
+  AND (u.dept_id IN (10, 20) OR u.id = 7);
+```
+
+试着把林舟自己的状态设想成与筛选值不符。带括号时，即使 `u.id = 7` 成立，这一行仍然过不了状态筛选。去掉括号，SQL 会先计算 `AND`，末尾的 `OR u.id = 7` 就能单独让整行通过。
+
+这里还有两层合并要分清。**部门和本人在同一条规则内用 `OR`，同一张表命中的多条独立规则由处理器用 `AND` 连接。** 如果页面又选了协作部 20，且它没有下级，原查询还会多出 `AND u.dept_id IN (20)`，林舟本人也随之被筛掉。
+
+## 没有条件和没有数据，怎么区分？
+
+[规则的返回分支](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-data-permission/src/main/java/cn/iocoder/yudao/framework/datapermission/core/rule/dept/DeptDataPermissionRule.java#L116-L146)里有两种看起来都带 `null` 的结果，含义相反。
+
+- `all` 为真时返回 Java 的 `null`，处理器跳过这条规则。业务筛选还在，[租户插件](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-tenant/src/main/java/cn/iocoder/yudao/framework/tenant/config/YudaoTenantAutoConfiguration.java#L74-L82)仍独立从[租户上下文](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-biz-tenant/src/main/java/cn/iocoder/yudao/framework/tenant/core/db/TenantDatabaseInterceptor.java#L40-L60)取编号。示例中的“全部”仍限于租户 3。
+- 部门集合为空且 `self` 为假，或两种表达式都构造不出来时，规则返回相当于 `NULL = NULL` 的 SQL 条件。这个比较的结果为未知，`WHERE` 不保留该行。比如仅本人角色查用户表能按 `id` 匹配，单独查部门表时没有本人列可用，就落到这个分支。
+
+还有几个特例会影响断点观察。没有启用角色时，范围计算会退回仅本人，但用户分页入口的权限检查仍可能先拒绝请求。有启用角色却全部未配置范围时，循环会逐个跳过，留下空集合和两个 `false`。计算范围的方法本身标了 `@DataPermission(enable = false)`，避免查询林舟所属部门时再次触发同一套计算。
+
+跨租户访问也有单独的判断。当[访问租户编号非空且与登录租户不同](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-security/src/main/java/cn/iocoder/yudao/framework/security/core/util/SecurityFrameworkUtils.java#L148-L158)时，处理器提前返回，跳过数据权限条件。租户插件是否过滤该表仍由它自己的上下文和忽略规则决定。只看 SQL 中有没有 `dept_id`，无法判断租户隔离是否生效。
+
+## 用四行数据手算一次
+
+假设四个账号都符合状态筛选，且没有其他规则。先用林舟的两个角色计算，再只给他加一个 `ALL` 角色。下表是按示意 SQL 推出的预期结果。
+
+| 用户编号 | 租户 | 部门 | 仅本人 + 自定义 20 | 再加 `ALL` |
+| --- | --- | --- | --- | --- |
+| 7 | 3 | 运营部 10 | 可见 | 可见 |
+| 8 | 3 | 运营部 10 | 可见 | 可见 |
+| 9 | 3 | 内容组 11 | 不可见 | 可见 |
+| 10 | 4 | 其他部门 30 | 不可见 | 不可见 |
+
+最值得核对的是用户 8。让角色乙也具备用户查询权限，再移除角色甲，用户 8 仍应可见。想追到原因，可以在 `getDeptDataPermission` 的自定义分支观察 `deptIds` 从 `{20}` 变成 `{10, 20}`，再到 `getExpression` 看本人条件消失后剩下的 `IN`。这两处就能定位运营部同事究竟是怎样进入结果集的。
+
+---
+
+[← 第 06 篇 · 租户边界](/posts/ruoyi-06-tenant)　·　[回到目录](/posts/ruoyi-00-overview)　·　[第 08 篇 · 新增与事务 →](/posts/ruoyi-08-create-user)

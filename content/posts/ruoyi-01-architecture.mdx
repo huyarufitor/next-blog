@@ -1,0 +1,117 @@
+---
+title: "从零理解企业级后台管理系统的整体架构"
+date: "2026-12-17"
+summary: "跟着一次用户列表查询，看 Vue 怎样发送部门编号、Spring Boot 默认装配哪些模块，以及后端怎样筛选用户、补齐部门名并返回分页结果。"
+category: "技术实践"
+tags:
+  - "ruoyi"
+  - "Vue 3"
+  - "Spring Boot"
+  - "MyBatis-Plus"
+  - "系统架构"
+cover: "/images/posts/ruoyi-01-architecture.png"
+draft: false
+unlisted: false
+---
+
+[系列导读](/posts/ruoyi-00-overview) · 第 01 篇 / 共 10 篇
+
+在「用户管理」左侧点一下运营部，浏览器只传了一个部门编号 `20`。假设返回的第一行是林舟，部门编号却是 `21`，表格里还写着「内容组」。筛选条件失效了吗？前端从哪里拿到了这个名字？
+
+先给这个虚构的例子补一条信息。运营部下设内容组，编号分别是 `20` 和 `21`，林舟在内容组。**请求里的部门编号决定查询范围，响应里的部门编号描述每个人的归属。** 两者之间经过了两次方向不同的查找。沿着它们走一遍，就能看清这套后台怎样分工。
+
+本文按 `yudao-ui-admin-vue3` 和 `ruoyi-vue-pro` 的固定版本静态阅读源码。下面只跟踪列表分页请求，假设当前账号有查询权限，也能看到示例中的部门和用户。
+
+## 点一下部门树，浏览器发出了什么
+
+假设你刚翻到第 4 页，每页 10 条。看[页面的部门点击处理函数](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/system/user/index.vue#L268-L274)，它依次写入 `deptId`、把 `pageNo` 改回 `1`、调用 `getList()`。如果运营部总共只有 12 人，沿用第 4 页就会让你以为这个部门没人。单纯翻页时，[分页组件](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/system/user/index.vue#L195-L200)直接调用 `getList()`，保留你选中的页码。
+
+[查询函数](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/system/user/index.vue#L230-L254)把整个 `queryParams` 交给 [UserApi.getUserPage](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/api/system/user/index.ts#L39-L42)。这里有个容易让 TypeScript 开发者犹豫的细节。形参写的是 `PageParam`，调用时会丢掉 `deptId` 吗？类型标注不会在运行时裁剪对象。这个函数把收到的对象原样交给 `request.get` 的 `params`，再由 [Axios 实例](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/config/axios/service.ts#L52-L61)把它序列化成查询串。
+
+按后端默认前缀，省略域名、代理改写和未填写的条件，预期到达应用的请求可以简写成这样。
+
+```http
+GET /admin-api/system/user/page?pageNo=1&pageSize=10&deptId=20 HTTP/1.1
+```
+
+浏览器和 Java 应用之间传递的是这些参数。Vue 的响应式对象留在浏览器里，后端收到参数后会构造自己的 Java 对象。要找到接收它的方法，先弄清应用启动时加载了哪些代码。
+
+## 这么多模块，要启动几个服务
+
+按这个提交的默认构建，后端启动入口是 **`yudao-server`，默认引入的 `yudao-module-*` 只有 `system` 和 `infra`**。用户管理属于 `system`。这两个模块随同一个 Spring Boot 应用加载，查用户无需再给 `system` 单独分配端口。
+
+读 Maven 项目时，可以拿下面三个问题逐层核对。
+
+| 问题 | 源码中的依据 |
+| --- | --- |
+| 从仓库根目录构建，会一起构建哪些项目？ | [根 POM 的 modules](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/pom.xml#L9-L36) 聚合了 `yudao-dependencies`、`yudao-framework`、`yudao-server`、`yudao-module-system` 和 `yudao-module-infra`。这张表列的是构建单元。 |
+| 哪些业务代码能随应用加载？ | [server 的 dependencies](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-server/pom.xml#L23-L59) 直接引入系统管理和基础设施模块。会员、报表、工作流、支付等依赖仍在 XML 注释里。 |
+| Spring 去哪里找控制器和服务？ | [启动类](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-server/src/main/java/cn/iocoder/yudao/server/YudaoServerApplication.java#L15-L24) 指定扫描基础包下的 `server` 和 `module`。扫描范围再大，也找不到没放进应用运行时类路径的业务类。 |
+
+举个反例。假设请求 `/admin-api/bpm/...` 收到一段结构完整的 JSON，能据此判断工作流已经启动吗？打开 `server` 自己的 [DefaultController](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-server/src/main/java/cn/iocoder/yudao/server/controller/DefaultController.java#L13-L33)，这里专门给工作流和支付等路径留了兜底方法，可以返回模块已禁用的提示。判断模块是否生效，得看处理请求的类来自哪里。
+
+## 把 URL 拆开，就能找到 Java 方法
+
+前端 API 文件里只写了 `/system/user/page`。如果在后端全局搜索完整 URL，可能错过它，因为 Spring 在注册路由时才把三段路径拼起来。
+
+- `/admin-api` 来自 [WebProperties 的默认值](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-web/src/main/java/cn/iocoder/yudao/framework/web/config/WebProperties.java#L14-L24)。[Web 自动配置](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-web/src/main/java/cn/iocoder/yudao/framework/web/config/YudaoWebAutoConfiguration.java#L53-L82)按控制器所在的包名匹配前缀，用户控制器位于 `controller.admin` 下。
+- `/system/user` 是 [UserController 类上的公共路径](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/controller/admin/user/UserController.java#L43-L52)。
+- `/page` 和 GET 方法由 [getUserPage 上的注解](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/controller/admin/user/UserController.java#L104-L118)指定。这里还声明了 `system:user:query` 权限检查。
+
+看方法签名里的 `@Valid UserPageReqVO`。Spring 把查询参数绑定到这个对象并执行校验。[UserPageReqVO](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/controller/admin/user/vo/user/UserPageReqVO.java#L16-L40) 自己声明了 `Long` 类型的 `deptId`，从父类 [PageParam](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-common/src/main/java/cn/iocoder/yudao/framework/common/pojo/PageParam.java#L25-L34) 继承了 `pageNo` 和 `pageSize`。所以在方法体第一行打断点，预期能读到三个数值 `20`、`1`、`10`。到这里，部门仍然只有一个。
+
+## 从一个部门编号到一页用户
+
+控制器把请求对象交给 [AdminUserServiceImpl.getUserPage](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/user/AdminUserServiceImpl.java#L368-L380)。这是同一个 Java 应用里的方法调用。顺着传给 `userMapper.selectPage` 的第二个参数看，真正改变查询范围的地方藏在 [getDeptCondition](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/user/AdminUserServiceImpl.java#L463-L470) 里。
+
+部门服务[逐层查找下级部门](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/dept/DeptServiceImpl.java#L234-L250)，用户服务收集这些部门的编号，再把选中的部门自身放回集合。假设运营部只有内容组这一个下级，`20` 就变成了 `{20, 21}`。如果漏掉最后一步，直属运营部的人反倒会从结果里消失。
+
+接下来轮到持久化层。[AdminUserMapper](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/dal/mysql/user/AdminUserMapper.java#L33-L42) 用 `inIfPresent` 对用户的部门编号做集合匹配，按用户编号降序排列。[AdminUserDO](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/dal/dataobject/user/AdminUserDO.java#L17-L34) 上的 `@TableName` 指向 `system_users` 表。用 SQL 表达这次筛选的核心条件，大致如下，省略了权限等附加条件和具体数据库的分页语法。
+
+```sql
+SELECT id, dept_id
+FROM system_users
+WHERE dept_id IN (20, 21)
+ORDER BY id DESC
+```
+
+如果清空部门选择，用户服务会交给 Mapper 一个空集合。[inIfPresent](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-mybatis/src/main/java/cn/iocoder/yudao/framework/mybatis/core/query/LambdaQueryWrapperX.java#L37-L42) 会跳过这个条件。它表达的是「本次不按部门筛选」，其他可见范围限制依然适用。
+
+分页逻辑可以继续跟到 [BaseMapperX](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-mybatis/src/main/java/cn/iocoder/yudao/framework/mybatis/core/mapper/BaseMapperX.java#L72-L89)。它把页码和每页条数交给 MyBatis-Plus，再取出当前页记录和匹配总条数，组装成 `PageResult<AdminUserDO>`。即使浏览器只发了一次列表请求，后端也可能已经为查部门层级和查用户多次访问数据库。
+
+## 返回时，部门编号又用了一次
+
+回到 [控制器拿到分页结果之后的几行](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/controller/admin/user/UserController.java#L109-L118)。当页有数据时，它从**当前页的用户记录**中收集部门编号，交给 [getDeptMap](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/dept/DeptService.java#L77-L80) 生成按编号查部门的映射表。随后 [buildUser](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/controller/admin/user/UserController.java#L235-L245) 把每条数据库记录转成面向页面的 `UserRespVO`，找到对应部门时才填入 `deptName`。
+
+现在可以解释林舟这一行了。筛选时用 `20` 找到范围 `{20, 21}`，展示时用林舟自己的 `21` 查到「内容组」。假如前端直接把左侧选中节点的名字填进每一行，就会把林舟的部门写错。
+
+最后还有两处叫 `data` 的地方。用下面这份假设只有一条匹配记录的简化响应，沿着返回值读就很清楚。
+
+```json
+{
+  "code": 0,
+  "msg": "",
+  "data": {
+    "list": [{ "nickname": "林舟", "deptId": 21, "deptName": "内容组" }],
+    "total": 1
+  }
+}
+```
+
+[CommonResult.success](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-common/src/main/java/cn/iocoder/yudao/framework/common/pojo/CommonResult.java#L72-L78) 把分页结果放进 `data`。[Axios 拦截器](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/config/axios/service.ts#L130-L135)先取出 HTTP 响应体，在[业务成功分支](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/config/axios/service.ts#L260-L273)返回上面整个对象。[request.get](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/config/axios/index.ts#L31-L35) 再取一次 `res.data`。因此页面里 `await` 得到的已经是分页对象，读 `data.list` 就能更新[表格里的昵称和部门列](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/system/user/index.vue#L107-L128)。
+
+## 手算一次翻页，检查自己读懂了哪一层
+
+假设可见范围内，运营部直属 8 人，内容组 4 人，每页 10 条，其他条件为空。先点运营部，再翻到第 2 页，最后点内容组。试着预测三个断点上的值。
+
+| 操作 | `getList` 发出前的 `deptId / pageNo` | Mapper 收到的部门集合 | 页面收到的 `list.length / total` |
+| --- | --- | --- | --- |
+| 点运营部 | `20 / 1` | `{20, 21}` | `10 / 12` |
+| 翻到第 2 页 | `20 / 2` | `{20, 21}` | `2 / 12` |
+| 点内容组 | `21 / 1` | `{21}` | `4 / 4` |
+
+这里有个容易被注释带偏的细节。页面把 `total` 注释成了「总页数」，但沿着 `mpPage.getTotal()` 往回看，前两次的 `total` 都应为 `12`，总页数才是 `2`。如果最后一次看到空表，先在浏览器里核对页码是否回到 `1`。如果行数正确，只有部门名为空，就去看 `deptMap` 里能否找到该行的 `deptId`。同一张表上的两种异常，排查起点相隔了大半条调用链。
+
+---
+
+[回到目录](/posts/ruoyi-00-overview)　·　[第 02 篇 · 路由与菜单 →](/posts/ruoyi-02-dynamic-routes)

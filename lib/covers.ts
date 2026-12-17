@@ -1,4 +1,5 @@
 export type CoverTheme =
+  | "ruoyi-series"
   | "warm-architecture"
   | "signal-systems"
   | "dependency-flow"
@@ -176,6 +177,24 @@ const coverDefinitions = new Map<string, CoverDefinition>([
     },
   ],
 ]);
+
+const ruoyiCovers = [
+  ["ruoyi-00-overview.png", "ruoyi 大型管理后台的前后端源码解析系列"],
+  ["ruoyi-01-architecture.png", "从零理解企业级后台管理系统的整体架构"],
+  ["ruoyi-02-dynamic-routes.png", "从登录到首页，Vue3 动态路由是如何生成的"],
+  ["ruoyi-03-token-refresh.png", "Axios 如何解决多个请求同时触发 Token 刷新的问题"],
+  ["ruoyi-04-rbac.png", "从数据库表设计理解 RBAC 权限模型"],
+  ["ruoyi-05-button-authorization.png", "前端按钮权限与后端接口鉴权如何配合"],
+  ["ruoyi-06-tenant.png", "SaaS 多租户系统如何实现数据隔离"],
+  ["ruoyi-07-data-permission.png", "MyBatis Plus 如何实现部门级数据权限"],
+  ["ruoyi-08-create-user.png", "从一次用户新增请求理解 Spring Boot 分层架构"],
+  ["ruoyi-09-codegen.png", "从数据库表到 Vue3 页面，代码生成器的实现原理"],
+  ["ruoyi-10-workflow.png", "深入理解工作流引擎与动态表单的设计"],
+] as const;
+
+for (const [name, title] of ruoyiCovers) {
+  coverDefinitions.set(name, { name, title, theme: "ruoyi-series" });
+}
 
 export function getCoverDefinition(name: string) {
   return coverDefinitions.get(name) ?? null;

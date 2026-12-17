@@ -1,0 +1,102 @@
+---
+title: "深入理解工作流引擎与动态表单的设计"
+date: "2026-12-17"
+summary: "沿着一张临时权限申请单，跟踪芋道如何在部署时保存表单规则、在发起时创建 Flowable 实例，并用审批人修改的变量重新判断分支。"
+category: "技术实践"
+tags:
+  - "ruoyi"
+  - "Flowable"
+  - "动态表单"
+  - "Vue 3"
+  - "Java"
+cover: "/images/posts/ruoyi-10-workflow.png"
+draft: false
+unlisted: false
+---
+
+[系列导读](/posts/ruoyi-00-overview) · 第 10 篇 / 共 10 篇
+
+运营部的林舟申请临时使用「用户管理」里的导出功能，填了 2 天。主管还没审批，管理员就把表单里的「申请天数」改成「授权天数」，又加了一个必填项「用途」，重新部署了流程。主管打开旧单，应该看到哪个版本？如果他把 2 天改成 3 天，发起时没出现的复核人会不会突然出现在审批链上？
+
+在这个虚构的流程里，主管审批后，流程经过一个排他网关，也就是从几条出线中选一条走。申请导出且天数达到 3 天就交给安全员复核，其余情况走默认线结束。假设主管只能编辑天数，复核人由主管指定。
+
+```text
+林舟提交 → 主管审批 → 排他网关 ── 导出且至少 3 天 → 安全员复核 → 结束
+                          └── 默认 → 结束
+```
+
+主管会看到旧版的「申请天数」，改成 3 天后仍会触发复核。要解释这两个结果，可以沿着两个字段读源码。`processDefinitionId` 决定从哪一版定义读取表单规则和流程图，`variables` 提供这一次判断分支时用的值。
+
+## 前端有发起页，服务端就能办审批吗？
+
+在这版 `ruoyi-vue-pro` 里，先看两处 Maven 配置。[根 POM 的模块列表](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/pom.xml#L13-L21)决定一起构建哪些子模块，[yudao-server 的依赖列表](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-server/pom.xml#L48-L53)决定启动项目直接引入哪些模块。两处的 `yudao-module-bpm` 都在注释里。提供流程引擎的 [Flowable starter](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-bpm/pom.xml#L69-L77) 又声明在 BPM 模块内。
+
+所以，即使能在 `yudao-ui-admin-vue3` 找到完整的发起页面，也得先确认目标服务实际包含 BPM 模块。下文假设模块已接入，只跟踪动态主表单和普通人工审批。
+
+## 保存表单和部署流程之间隔着什么？
+
+把流程设计器里的可编辑模型记作 M。点击部署时，[`deployModel`](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-bpm/src/main/java/cn/iocoder/yudao/module/bpm/service/definition/BpmModelServiceImpl.java#L271-L300) 读取描述流程图的 BPMN XML，校验图、表单和任务分配规则，再把这些材料交给定义服务。模型还可以继续改，已发起的单据怎样找到当时的版本？
+
+[定义服务](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-bpm/src/main/java/cn/iocoder/yudao/module/bpm/service/definition/BpmProcessDefinitionServiceImpl.java#L141-L173)先把 XML 交给 Flowable 部署，再按部署 ID 查出这次生成的流程定义。当 `form != null` 时，服务把 `form.getFields()` 和 `form.getConf()` 分别写入 `formFields`、`formConf`，连同 `definition.getId()` 一起插入[流程定义扩展表 `bpm_process_definition_info`](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-bpm/src/main/java/cn/iocoder/yudao/module/bpm/dal/dataobject/definition/BpmProcessDefinitionInfoDO.java#L24-L54)。**动态主表单的快照在部署时生成，同一版定义下的多张申请单共用这份规则。**
+
+流程定义是部署后可执行的一版规则。每发起一张申请，就按这版规则创建一个流程实例。主管收到的待办叫任务，它只对应实例中的一次办理。同一张申请走到安全员手里，任务 ID 会变，实例 ID 保持不变。
+
+| 操作 | 定义和实例 | 主管看到的主表单 |
+| --- | --- | --- |
+| 首次部署 M，林舟发起申请 | 定义 D1，实例 I1 | 申请天数 |
+| 只在设计器保存新表单 | I1 仍关联 D1，新申请沿用 D1 | 申请天数 |
+| 再次部署 M，另发一单 | I1 关联 D1，新实例 I2 关联 D2 | I1 显示申请天数，I2 显示授权天数和用途 |
+
+再次部署时，模型服务挂起旧定义，并把模型的 `deploymentId` 更新为新部署的编号。注意[挂起调用的第二个参数](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-bpm/src/main/java/cn/iocoder/yudao/module/bpm/service/definition/BpmProcessDefinitionServiceImpl.java#L190-L197)是 `false`，已有实例不会随定义一起挂起。因此主管仍可处理 I1。若林舟一直开着 D1 的发起页，等到 D2 部署后才提交，后端会拒绝用已挂起的 D1 创建新实例。
+
+这也解释了快照的适用范围。[表单配置校验](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-bpm/src/main/java/cn/iocoder/yudao/module/bpm/service/definition/BpmModelServiceImpl.java#L535-L550)在 `NORMAL` 分支按 `formId` 取表单，业务表单分支检查创建页和查看页路径后返回 `null`。自定义 Vue 页日后改版，单靠这套快照机制无法还原旧组件。
+
+## Vue 怎样把规则和答案装回同一张表？
+
+表单设计器产出的 `conf` 是整体选项，`fields` 是字符串数组，每一项都由一条规则单独序列化而来。[`formCreate.ts` 的编解码函数](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/utils/formCreate.ts#L7-L37)能解释为什么只解析一次外层 JSON 还得不到控件。要渲染表单，[`setConfAndFields2`](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/utils/formCreate.ts#L47-L68) 会逐项解码，把配置、规则、已有值分别放进 `option`、`rule`、`value`。
+
+打开 I1 时，[后端查询审批详情](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-bpm/src/main/java/cn/iocoder/yudao/module/bpm/service/task/BpmProcessInstanceQueryServiceImpl.java#L284-L313)先从历史实例取出它自己的 `processDefinitionId`，据此查扩展信息和流程图。[Vue 详情页首次构造表单](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/bpm/processInstance/detail/index.vue#L249-L285)时，把定义的 `formConf`、`formFields` 和实例的 `formVariables` 交给同一个函数，再应用当前节点的字段权限。
+
+于是「申请天数」来自 D1 的规则，数字 `2` 来自 I1 里键为 `days` 的值，主管能否改它还取决于节点权限。假如要查林舟**最初**填了几天，仅凭 D1 的规则和实例当前值就不够了。主管改过的 `days` 也能回填到这个旧控件里。
+
+## 填表时已经看到审批人，实例何时创建？
+
+发起页有两类请求。[`watch` 触发的查询](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/bpm/processInstance/create/ProcessDefinitionDetail.vue#L173-L202)把当前值序列化成 `processVariablesStr`，连同定义 ID 和发起节点标识查询审批详情。后端会[预测尚未运行的节点](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-bpm/src/main/java/cn/iocoder/yudao/module/bpm/service/task/BpmProcessInstanceQueryServiceImpl.java#L354-L361)。这时页面可以画出时间线，林舟还可以继续改天数。
+
+等到[点击提交](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/bpm/processInstance/create/ProcessDefinitionDetail.vue#L334-L341)，页面才把 `detailForm.value.value` 作为 `variables` 传给创建接口。发起人选定的审批人单独放在 `startUserSelectAssignees`。Java 端把表单值接成 `Map<String, Object>`，可以先把它理解成一个按字段名取值的对象。
+
+[管理端创建入口](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-bpm/src/main/java/cn/iocoder/yudao/module/bpm/service/task/BpmProcessInstanceUpdateServiceImpl.java#L89-L140)按定义 ID 找到表单规则，逐项检查能识别的必填标记，再按 `field` 或备用的 `key` 取值。这里检查的是 `null` 和空白字符串。若 `days` 传入数字 `0`，这段必填检查不会拦住它。要保证天数为正，还得有范围校验。
+
+进入 [`createProcessInstance0`](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-bpm/src/main/java/cn/iocoder/yudao/module/bpm/service/task/BpmProcessInstanceUpdateServiceImpl.java#L157-L208)，服务检查定义状态、发起权限和自选审批人，补入发起人 ID、审批中状态等流程变量，再将定义 ID 和变量交给 Flowable。`processInstanceBuilder.start()` 返回实例，林舟这张单才有了自己的 I1。
+
+## 主管只多批一天，为什么会多出一位审批人？
+
+[审批按钮取值](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/bpm/processInstance/detail/ProcessInstanceOperationButton.vue#L1285-L1300)时会遍历主表单的 `writableFields`。按开头的权限设置，主管提交的主表单变量只有 `days`。只用这个对象判断分支，会漏掉另一半条件「申请导出」。
+
+把[普通审批的两次 `putAll`](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-bpm/src/main/java/cn/iocoder/yudao/module/bpm/service/task/BpmTaskUpdateServiceImpl.java#L197-L227)翻译成 TypeScript，就能手算出网关需要的两个业务字段。
+
+```ts
+const instance = { action: 'export', days: 2 }
+const submitted = { days: 3 }
+const merged = { ...instance, ...submitted }
+const needsReview = merged.action === 'export' && merged.days >= 3
+```
+
+先放实例原值，再放本次提交值。同名的 `days` 变成 3，本次没传的 `action` 仍是 `export`。审批弹窗[查询下一节点](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/bpm/processInstance/detail/ProcessInstanceOperationButton.vue#L850-L865)时，后端也会[按相同顺序合并变量](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-bpm/src/main/java/cn/iocoder/yudao/module/bpm/service/task/BpmProcessInstanceQueryServiceImpl.java#L383-L397)，再从当前任务沿流程图往下找。[排他网关的预测逻辑](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-bpm/src/main/java/cn/iocoder/yudao/module/bpm/framework/flowable/core/util/BpmnModelUtils.java#L1188-L1200)先找满足条件的非默认出线，找不到才查默认线。按示例，主管这时就应看到安全员复核节点。
+
+真正点通过时，页面把[当前任务 ID、变量和 `nextAssignees`](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/bpm/processInstance/detail/ProcessInstanceOperationButton.vue#L941-L965)一起提交。服务端会[重新查找后续用户任务](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-bpm/src/main/java/cn/iocoder/yudao/module/bpm/service/task/BpmTaskUpdateServiceImpl.java#L267-L279)。若复核节点采用 `APPROVE_USER_SELECT` 且尚未指定人选，[漏选会触发异常](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-bpm/src/main/java/cn/iocoder/yudao/module/bpm/service/task/BpmTaskUpdateServiceImpl.java#L302-L325)。校验通过后，`runtimeService.setVariables` 先写回实例变量，`taskService.complete` 再带着本次提交的任务局部变量完成主管的待办。后续节点能读到完整条件，靠的是前一步写回。
+
+## 在两处断点验证分支
+
+以下是静态阅读得到的预期。用两张初始值相同的测试单，在 `getNextApprovalNodeList` 调用 `getNextUserTasks` 前观察合并结果，再在 `approveTask` 调用 `runtimeService.setVariables` 前检查能否到达断点。
+
+| 主管操作 | 预测时的业务变量 | 预期结果 |
+| --- | --- | --- |
+| 保持 2 天 | `export`、`2` | 默认线结束，无需选择安全员，可到达写回处 |
+| 改为 3 天 | `export`、`3` | 出现复核节点，选定安全员后可到达写回处 |
+
+如果第二张单仍预测结束，先看第一个断点里的 `days`。再做一次对照，给主管的审批节点加一张独立表单，也放一个 `days` 字段，值设为 `2`。回看审批按钮取值的最后那次 `Object.assign`，节点表单值会覆盖主表单的 `3`，请求发出前天数就变回了 `2`。这时沿着请求里的字段名往回查，比先改网关表达式更直接。
+
+---
+
+[← 第 09 篇 · 元数据与模板](/posts/ruoyi-09-codegen)　·　[回到目录](/posts/ruoyi-00-overview)

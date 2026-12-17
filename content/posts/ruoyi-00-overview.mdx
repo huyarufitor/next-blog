@@ -1,0 +1,62 @@
+---
+title: "ruoyi 大型管理后台的前后端源码解析系列"
+date: "2026-12-17"
+summary: "从用户列表的一次查询开始，沿着 Vue 3、Spring Boot 和 SQL 追踪请求，再看代码生成与工作流如何把配置变成页面和行为。"
+category: "技术实践"
+tags:
+  - "ruoyi"
+  - "Vue 3"
+  - "Spring Boot"
+  - "源码解析"
+cover: "/images/posts/ruoyi-00-overview.png"
+draft: false
+unlisted: false
+---
+
+假设你接手了一个后台。新同事能打开用户管理页，能看到几名同事，却找不到另一个部门的用户。她问你，能不能帮忙开一下权限？
+
+先别急着给她加角色。打开页面、调用查询接口、读到某一行数据，分别由不同的代码决定。即使前两步都成功，第三步也可能只返回本部门的记录。如果查询条件还保留着上一次选中的部门，权限全对也会少一截数据。
+
+这十篇写给已经能做 Vue 页面、想顺着一条请求读懂 Java 后端的开发者。先从一个能在浏览器里看到的结果出发，追到改变结果的那一行代码。遇到不熟悉的 Java 类，先看它收到了什么、把什么交给下一层，再决定要不要读完整个类。
+
+## 按顺序读完十篇
+
+| 篇目 | 读源码时带着的问题 |
+| --- | --- |
+| 01 · [从零理解企业级后台管理系统的整体架构](/posts/ruoyi-01-architecture) | 点击查询后，谁把数据库记录变成表格的一行？ |
+| 02 · [从登录到首页，Vue3 动态路由是如何生成的](/posts/ruoyi-02-dynamic-routes) | 后端返回的菜单，怎么找到本地的 Vue 组件？ |
+| 03 · [Axios 如何解决多个请求同时触发 Token 刷新的问题](/posts/ruoyi-03-token-refresh) | 三个请求同时过期，谁等待，谁重发，失败又会怎样？ |
+| 04 · [从数据库表设计理解 RBAC 权限模型](/posts/ruoyi-04-rbac) | 同一个人拥有两个角色，撤掉一个会失去哪几项授权？ |
+| 05 · [前端按钮权限与后端接口鉴权如何配合](/posts/ruoyi-05-button-authorization) | 按钮已经显示，后端为什么还要再判断一次？ |
+| 06 · [SaaS 多租户系统如何实现数据隔离](/posts/ruoyi-06-tenant) | 一次查询使用的租户编号从哪里来，什么时候消失？ |
+| 07 · [MyBatis Plus 如何实现部门级数据权限](/posts/ruoyi-07-data-permission) | 在同一租户内，两个人执行同一查询为何结果不同？ |
+| 08 · [从一次用户新增请求理解 Spring Boot 分层架构](/posts/ruoyi-08-create-user) | 表单提交后，谁校验，谁写库，哪几次写入一起回滚？ |
+| 09 · [从数据库表到 Vue3 页面，代码生成器的实现原理](/posts/ruoyi-09-codegen) | 改了数据库字段，哪些配置与代码还要跟着改？ |
+| 10 · [深入理解工作流引擎与动态表单的设计](/posts/ruoyi-10-workflow) | 审批表单改版后，旧流程应该读哪一版字段？ |
+
+## 第一次跟读，先记下三个值
+
+从[前端的 getUserPage](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/api/system/user/index.ts#L40-L42) 开始。打开用户列表，选中一个部门再清空筛选。如果暂时没有运行环境，就用下面的假设数据手算。
+
+| 观察点 | 可以问什么 | 一组假设值 |
+| --- | --- | --- |
+| 请求中的部门筛选 | 用户主动缩小了范围吗？ | 选中运营部后再清空 |
+| 响应中的总条数 | 服务端一共查到了多少条？ | 清空后 `total` 从 8 变成 23 |
+| 当前页数组长度 | 页面到底拿到了多少行？ | 每页 10 条，第一页从 8 行变成 10 行 |
+
+如果同事说“明明有 23 个用户，怎么只看到 10 个”，分页已经提供了一个能验证的解释。如果清空后总条数仍是 8，下一步可以对照第 6、7 篇，查租户边界和数据范围。如果根本没发出请求，就回到第 2、5 篇看页面和操作入口。每次只改变一个条件，往往比一次点开十个文件更快。
+
+## 对照哪个版本
+
+系列名沿用 ruoyi，具体分析的是芋道的 `ruoyi-vue-pro` 单体后端和配套 Vue 3 管理端。源码链接固定到以下提交。阅读其他分支时，可以用文中的类名和函数名重新定位。
+
+| 代码 | 分支与快照 | 许可证 |
+| --- | --- | --- |
+| Vue 3 管理端 | [yudao-ui-admin-vue3 · master · 0993222](https://github.com/yudaocode/yudao-ui-admin-vue3/tree/09932226b1a2350dabbbad4b2e9ea52855a1d86d) | [MIT](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/LICENSE) |
+| Java 单体后端 | [ruoyi-vue-pro · master-jdk17 · f7fb283](https://github.com/YunaiV/ruoyi-vue-pro/tree/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5) | [MIT](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/LICENSE) |
+
+后端默认引入系统与基础设施模块。[启动模块的依赖列表](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-server/pom.xml#L24-L53)里，工作流依赖处于注释状态。第 10 篇可以直接跟读代码，若要在界面操作，还需单独启用 BPM 并准备流程和表单。
+
+林舟是贯穿各篇的虚构人物。各篇练习彼此独立，用户、角色和部门编号以当篇为准。第 3 篇还单独运行了前端拦截器的 401 分支，记录模拟请求的重发顺序。其余断点和操作步骤供读者在自己的测试环境复核。
+
+[开始阅读第 01 篇 · 从零理解企业级后台管理系统的整体架构 →](/posts/ruoyi-01-architecture)

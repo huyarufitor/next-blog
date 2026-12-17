@@ -1,0 +1,85 @@
+---
+title: "前端按钮权限与后端接口鉴权如何配合"
+date: "2026-12-17"
+summary: "沿用户管理的“修改”按钮追踪弹窗回填和保存请求，用撤权前后的角色集合推演按钮仍可见时后端为何会拒绝更新。"
+category: "技术实践"
+tags:
+  - "ruoyi"
+  - "Vue 3"
+  - "Pinia"
+  - "Spring Security"
+  - "权限管理"
+cover: "/images/posts/ruoyi-05-button-authorization.png"
+draft: false
+unlisted: false
+---
+
+[系列导读](/posts/ruoyi-00-overview) · 第 05 篇 / 共 10 篇
+
+假设运营部的林舟在用户管理里点了“修改”。弹窗已经填好了同事的资料，他正准备改备注。此时管理员收回了林舟的修改权限，保留查询权限。林舟的页面一直没刷新，弹窗里的“确定”还能点。这次保存能走到哪一步？
+
+先约定两个条件。林舟用的是同一租户下的普通账号，提交时后端查到的授权关系已经更新。此时即使表单校验通过，预期请求也会停在 `UserController.updateUser` 的方法体之前。要解释这个结果，得把按钮渲染、详情回填和保存分开看。
+
+## “修改”按钮从哪里知道林舟能做什么
+
+[用户列表的操作列](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/system/user/index.vue#L148-L158)把两件事写在同一个 `el-button` 上。`v-hasPermi` 收到 `['system:user:update']`，点击事件收到 `'update'` 和 `scope.row.id`。前者决定按钮能否留在页面，后者告诉弹窗要编辑哪一行。
+
+如果你在侧边栏的菜单树里找不到“修改”，可以看看同一份响应里的 `permissions`。[AuthController 组装权限信息](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/controller/admin/auth/AuthController.java#L225-L249)时，先从菜单列表提取权限标识，随后才构建 `menus` 树。构建树的第一步就移除了按钮节点。这个顺序让前端既能拿到 `system:user:update`，又不用给“修改”生成一条导航。
+
+前端通过 [getInfo](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/api/login/index.ts#L78-L85) 取回权限信息。[Pinia 的用户模块](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/store/modules/user.ts#L63-L87)把 `userInfo.permissions` 转成 `Set`。假设只看与本次操作相关的两项，林舟打开页面时，集合里有 `system:user:query` 和 `system:user:update`。
+
+[hasPermi 指令](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/directives/permission/hasPermi.ts#L5-L32)先看集合里有没有 `*:*:*`，再用 `some` 检查传入数组中是否至少一项命中。林舟命中了修改标识，按钮留下。若两种检查都没通过，指令会从父节点移除这个元素。整个判断只读浏览器里的集合，没有向后端请求一次授权。
+
+刷新页面就一定会拿到最新权限吗？回头看 `setUserInfoAction`。本地有用户信息缓存时，它仍会尝试调用 `getInfo`。如果这次请求失败，原先读出的缓存还在，当前会话检查通过后，旧权限仍会被写进集合。排查按钮显示异常时，先看这次请求是否成功，再核对响应中的权限标识。
+
+再考虑一个容易写错的条件。假如为了兼顾回填和保存，把查询、修改两个标识都填进指令数组，只有查询权限的人也能看到“修改”。`some` 表达的是任选一项，数组加长反而放宽了显示条件。
+
+## 打开弹窗和保存各查什么权限
+
+[列表的 openForm](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/system/user/index.vue#L276-L280)把类型和行 ID 交给子组件。[UserForm 的 open 和 submitForm](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/system/user/UserForm.vue#L153-L199)分别处理回填与提交。沿着 [UserApi 的请求定义](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/api/system/user/index.ts#L49-L62)追踪这条记录，可以对上两个不同的 Java 方法。下表省略统一的接口前缀。
+
+| 时机 | 前端请求 | 后端方法 | 方法要求的权限 |
+| --- | --- | --- | --- |
+| 打开已有记录，读取资料 | `GET /system/user/get?id=42` | [getUser](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/controller/admin/user/UserController.java#L147-L155) | `system:user:query` |
+| 表单校验通过，提交修改 | `PUT /system/user/update` | [updateUser](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/controller/admin/user/UserController.java#L62-L68) | `system:user:update` |
+
+这里的 `42` 是虚构的目标用户编号。`open` 先显示弹窗，再等详情返回并赋给 `formData.value`。所以看见弹窗只能说明前端执行到了打开这一步。即使资料已经回填，也只能说明那次读取成功了。
+
+再看[弹窗底部的“确定”](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/system/user/UserForm.vue#L92-L95)，它用 `formLoading` 控制禁用状态，点击后进入 `submitForm`。在修改分支，前端把表单数据交给 `updateUser`。列表按钮当时的权限判断结果没有随表单传过去。即便在这里再检查一次同一个 Pinia 集合，读到的也可能仍是撤权前的值。
+
+## Java 怎么知道该查谁的权限
+
+在 `UserController.updateUser` 上方有一行 `@PreAuthorize("@ss.hasPermission('system:user:update')")`。从 Vue 跟过来，最容易混淆的是两个 `@` 的含义。
+
+外层的 `@PreAuthorize` 是 Java 注解。项目通过 [EnableMethodSecurity](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-security/src/main/java/cn/iocoder/yudao/framework/security/config/YudaoWebSecurityConfigurerAdapter.java#L46-L49) 开启方法安全。Spring Security 会在进入控制器方法体前求值，只有表达式通过，方法体里的 `userService.updateUser(reqVO)` 才有机会执行。把断点只打在这一行，恰好会错过拒绝发生的位置。
+
+引号内的 `@ss` 引用了一个名叫 `ss` 的 Spring Bean。沿着[注册这个名字的配置](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-security/src/main/java/cn/iocoder/yudao/framework/security/config/YudaoSecurityAutoConfiguration.java#L90-L93)就能找到 [SecurityFrameworkServiceImpl](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-security/src/main/java/cn/iocoder/yudao/framework/security/core/service/SecurityFrameworkServiceImpl.java#L24-L42)。它把单个标识交给 `hasAnyPermissions`。本文的同租户场景不走[跨租户特殊分支](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-security/src/main/java/cn/iocoder/yudao/framework/security/core/util/SecurityFrameworkUtils.java#L148-L158)，接下来会调用 `getLoginUserId()`，取不到登录人编号就返回 `false`。
+
+假设林舟的编号是 `7`，那么[权限 API 转交给权限服务](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/api/permission/PermissionApiImpl.java#L35-L38)的就是 `7` 和 `system:user:update`。表单里的 `42` 留给业务方法用。把这两个编号分开，就能看出这条表达式的边界。它检查林舟能否执行修改操作，单凭它还无法判断林舟能否修改指定部门的某个人，也无法保证后续[业务校验与更新](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/user/AdminUserServiceImpl.java#L160-L170)一定成功。
+
+## 手算一次撤权前后的结果
+
+[PermissionServiceImpl 的决策逻辑](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/permission/PermissionServiceImpl.java#L62-L111)先取林舟的[已启用角色](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/permission/PermissionServiceImpl.java#L250-L257)。对于这里传入的非空权限标识，没有可用角色就直接拒绝。接着，服务按权限标识查出对应的菜单 ID 列表，再逐个查出拥有这些菜单的角色 ID。任意一个菜单的角色集合与林舟的角色集合有交集，就通过。
+
+用下面这组虚构编号试算。假设修改标识只对应菜单 `501`，林舟始终拥有角色 `11` 和 `12`。管理员只收回角色 `12` 对菜单 `501` 的授权，角色 `19` 的授权保持不变。
+
+| 时机 | 林舟的启用角色 | 拥有菜单 501 的角色 | 交集 | 普通账号的预期结果 |
+| --- | --- | --- | --- | --- |
+| 撤权前 | `{11, 12}` | `{12, 19}` | `{12}` | 允许进入方法体 |
+| 撤权后 | `{11, 12}` | `{19}` | 空集 | 拒绝进入方法体 |
+
+再改一个条件试试。如果同一标识还对应菜单 `502`，角色 `11` 拥有它，撤掉 `501` 上的授权后，预期仍会通过。第一个菜单没有交集，循环还会继续。即便所有菜单都没命中，外层还会检查超级管理员身份，所以用超管账号验证普通角色的撤权效果也容易误判。
+
+## 怎样确认保存停在哪一步
+
+回到林舟的弹窗。要在本地测试环境验证表中第二行，可以按下面的顺序设断点。为避免两次请求混在一起，给 Java 权限判断的断点加上条件，只观察 `system:user:update`。
+
+1. 在撤权前打开用户列表，观察指令的 `hasPermission` 函数。预期 Pinia 集合包含修改标识。打开弹窗，等资料回填后再撤权，保留这个页面。
+2. 点击“确定”，在浏览器的网络面板里找更新请求。如果只有详情请求，先看 `submitForm` 有没有在表单校验处提前返回。此时仅凭控制器断点没命中，还不能归因于后端拒绝。
+3. 如果看到了更新请求，在 Java 的 `hasAnyPermission` 里依次检查 `roleIds`、`menuIds` 和 `menuRoleIds`。预期只有菜单 `501` 参与计算，交集为空。继续执行，预期命中[权限不足异常处理方法](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-framework/yudao-spring-boot-starter-web/src/main/java/cn/iocoder/yudao/framework/web/core/handler/GlobalExceptionHandler.java#L296-L305)，它会把拒绝结果包装为 `CommonResult.error(FORBIDDEN)`。控制器里调用 `userService.updateUser` 的断点应当保持未命中。
+
+以上是根据固定版本源码做的静态推演。服务端也使用缓存，[分配角色菜单的方法](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-system/src/main/java/cn/iocoder/yudao/module/system/service/permission/PermissionServiceImpl.java#L133-L156)声明了相关缓存清理。实际排查时，先确认断点里读到的角色集合是否已经改变，再判断授权结果。只看旧页面上的按钮，无法推断撤权何时生效。
+
+---
+
+[← 第 04 篇 · 角色与权限](/posts/ruoyi-04-rbac)　·　[回到目录](/posts/ruoyi-00-overview)　·　[第 06 篇 · 租户边界 →](/posts/ruoyi-06-tenant)

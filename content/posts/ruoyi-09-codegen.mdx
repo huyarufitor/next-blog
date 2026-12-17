@@ -1,0 +1,115 @@
+---
+title: "从数据库表到 Vue3 页面，代码生成器的实现原理"
+date: "2026-12-17"
+summary: "沿着虚构名牌表的 display_name 一列，追踪元数据如何变成生成配置、Element Plus 搜索框和 Java 查询条件。"
+category: "技术实践"
+tags:
+  - "ruoyi"
+  - "Vue 3"
+  - "Element Plus"
+  - "Java"
+  - "代码生成"
+cover: "/images/posts/ruoyi-09-codegen.png"
+draft: false
+unlisted: false
+---
+
+[系列导读](/posts/ruoyi-00-overview) · 第 09 篇 / 共 10 篇
+
+## 把模糊查询改成精确查询，为什么预览里的搜索框没变？
+
+假设运营部要给活动参加者打印名牌。林舟在后台输入一个“林”字，想找出所有名字里带“林”的人。后来同事希望按完整显示名核对名牌，于是他把代码生成器里的“查询方式”从 `LIKE` 改成 `=`，保存后再看 `index.vue`。两次预览里，搜索框都绑定着 `queryParams.displayName`。怎么判断这次修改有没有生效？
+
+可以在两次预览里分别打开 `BadgeMapper.java`。在下面的例子中，预期变化是 `likeIfPresent` 换成了 `eqIfPresent`。两个文件读同一份字段配置，各自只用其中一部分。顺着这列读一遍源码，就能知道下一次该对比哪两个文件。
+
+## 导入时，数据库能告诉生成器什么
+
+用一张虚构的 MySQL 表做手算。保留主键，避免触发无主键时的兜底逻辑。全文只追踪 `display_name` 一列，以下输出均由固定版本的源码推导，未连接数据库或运行生成器。
+
+```sql
+CREATE TABLE demo_badge (
+  id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY COMMENT '编号',
+  display_name VARCHAR(40) NOT NULL COMMENT '显示名'
+) COMMENT='名牌表';
+```
+
+[导入入口](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/service/codegen/CodegenServiceImpl.java#L75-L79)按表名取得 MyBatis-Plus 的 `TableInfo`。可以把它看成一个包含表名、注释和字段数组的对象，数组里的每个 `TableField` 描述一列。这里特意写全了注释，因为[导入校验](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/service/codegen/CodegenServiceImpl.java#L128-L143)会拒绝缺少表注释或任意一列注释的表。
+
+[CodegenBuilder](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/service/codegen/inner/CodegenBuilder.java#L121-L151) 按第一个下划线拆表名，得到模块名 `demo`、业务名 `badge` 和类名 `Badge`。接着它把每个字段转换成 `CodegenColumnDO`。这里的 DO 是要存进数据库的一条生成配置。把[列转换方法](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/service/codegen/inner/CodegenBuilder.java#L163-L174)的赋值按来源拆开，就能看出哪些值需要依赖上游的类型映射。
+
+| 来源 | 本例的列配置 | 后续用途 |
+| --- | --- | --- |
+| 列名和注释 | `columnName = display_name`，`columnComment = 显示名` | 标识原列，提供控件文案 |
+| JDBC 元数据 | `dataType = VARCHAR`，`nullable = false` | 记录类型名和可空性 |
+| 主键标记 | `primaryKey = false` | 允许这列进入普通录入表单 |
+| `TableField` 的属性名和列类型 | 假定 `javaField = displayName`，`javaType = String` | 生成 Vue 属性和 Java 字段 |
+
+注意 `VARCHAR(40)` 里的 `40`。这里取的是 JDBC 类型名，长度没有进入上面这组赋值。稍后读输入框模板时，可以专门找找有没有 `maxlength`。
+
+## 谁决定显示名用 LIKE
+
+数据库知道这列能存字符串，至于用户想搜半个名字还是完整名字，建表语句没说。生成器先做一次猜测。[默认条件表](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/service/codegen/inner/CodegenBuilder.java#L35-L44)把 `name` 映射到 `LIKE`，[匹配逻辑](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/service/codegen/inner/CodegenBuilder.java#L183-L227)检查的是 `javaField` 的后缀，忽略大小写。所以 `displayName` 的 `Name` 能命中。换成同样类型、同样注释的 `displayLabel`，就会落到默认的 `=`。
+
+控件走另一套规则。`displayName` 没有匹配到[控件后缀](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/service/codegen/inner/CodegenBuilder.java#L46-L62)，`String` 也没触发布尔和日期时间的特殊处理，最终取 `htmlType = input`。这列是普通业务字段，插入、编辑、查询和列表展示默认都开启。
+
+[导入服务](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/service/codegen/CodegenServiceImpl.java#L101-L116)先保存表配置，再用它的编号关联并批量保存列配置。打开前端的 [ColumInfoForm.vue](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/infra/codegen/components/ColumInfoForm.vue#L38-L85)，能看到四个容易混在一起的字段。
+
+| 界面项 | 绑定的字段 | 本例保存后的值 |
+| --- | --- | --- |
+| 查询 | `listOperation` | `true` |
+| 列表 | `listOperationResult` | `true` |
+| 查询方式 | `listOperationCondition` | 从 `LIKE` 改为 `=` |
+| 显示类型 | `htmlType` | `input` |
+
+点击保存时，[编辑页](https://github.com/yudaocode/yudao-ui-admin-vue3/blob/09932226b1a2350dabbbad4b2e9ea52855a1d86d/src/views/infra/codegen/EditTable.vue#L62-L72)提交整份表单，[后端](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/service/codegen/CodegenServiceImpl.java#L170-L175)按编号更新表和列的生成配置。再点预览，[生成服务](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/service/codegen/CodegenServiceImpl.java#L357-L367)按 `tableId` 读回这两组记录。这也解释了为什么 `Name` 后缀的默认规则不会在每次预览时把 `=` 改回 `LIKE`。
+
+## 标准版 Element Plus 到底走哪套模板
+
+这里很容易被目录名带偏。打开[前端类型枚举](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/enums/codegen/CodegenFrontTypeEnum.java#L13-L30)，标准版 `VUE3_ELEMENT_PLUS` 的值是 `20`，另外还有两个带 EP 的 Vben5 选项 `50` 和 `51`。导入时 `frontType` 取项目配置，本例明确选管理后台、普通单表、前端类型 `20`。
+
+[CodegenEngine](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/service/codegen/inner/CodegenEngine.java#L393-L401) 把 `table.frontType` 传给 `getTemplates`，将[公共后端模板和对应的一行前端模板合并](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/service/codegen/inner/CodegenEngine.java#L686-L690)。沿着[页面注册项](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/service/codegen/inner/CodegenEngine.java#L131-L137)和 [API 注册项](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/service/codegen/inner/CodegenEngine.java#L148-L149)里的 `vue3TemplatePath` 继续看，[路径函数](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/service/codegen/inner/CodegenEngine.java#L799-L806)给模板补上 `codegen/vue3/` 和 `.vm`。代入名牌表的名字，挑三个文件看就够了。
+
+| 后端资源目录下的模板 | 输出到 `yudao-ui-admin-vue3/src/` 下的文件 |
+| --- | --- |
+| `codegen/vue3/views/index.vue.vm` | `views/demo/badge/index.vue` |
+| `codegen/vue3/views/form.vue.vm` | `views/demo/badge/BadgeForm.vue` |
+| `codegen/vue3/api/api.ts.vm` | `api/demo/badge/index.ts` |
+
+引擎把 `table`、`columns` 和主键列放进[模板变量表](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/service/codegen/inner/CodegenEngine.java#L570-L578)。[Velocity](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/service/codegen/inner/CodegenEngine.java#L331-L335) 在 Java 进程里处理 `.vm` 文件。读模板时可以把 `#foreach` 想成遍历数组，把 `#if` 想成条件分支。分支决定哪些文字会写进 `.vue` 文件。等浏览器执行 Vue 代码时，这些指令已经消失了。
+
+## 同一列在四个文件里分别留下什么
+
+[搜索区模板](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/resources/codegen/vue3/views/index.vue.vm#L11-L37)先检查 `listOperation`，再根据 `htmlType` 选控件。其中有一行 `v-model="queryParams.${javaField}"`。Velocity 在生成时只替换 `${javaField}`，保留 `queryParams.` 这段文字。等 Vue 在浏览器里运行时，`v-model` 才把输入的搜索词写进对象。省略样式和事件后，预期得到下面的片段。
+
+```vue
+<el-form-item label="显示名" prop="displayName">
+  <el-input v-model="queryParams.displayName" placeholder="请输入显示名" />
+</el-form-item>
+```
+
+这里没有从 `VARCHAR(40)` 推导出的 `maxlength`。再看[查询参数初始化和分页调用](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/resources/codegen/vue3/views/index.vue.vm#L312-L345)，`LIKE` 和 `=` 都让 `displayName` 初始为 `undefined`。用户输入后，`BadgeApi.getBadgePage(queryParams)` 把参数交给 [API 方法](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/resources/codegen/vue3/api/api.ts.vm#L60-L66)。两种查询方式传的都可以是同一个字符串“林”。
+
+同一个页面下方的[表格模板](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/resources/codegen/vue3/views/index.vue.vm#L198-L222)重新遍历列，检查 `listOperationResult`。本例没配字典，普通列会得到 `prop="displayName"`。而在 `BadgeForm.vue` 里，[新增或编辑任一开启](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/resources/codegen/vue3/views/form.vue.vm#L10-L16)就能进入表单分支，非主键的[文本框](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/resources/codegen/vue3/views/form.vue.vm#L42-L45)绑定 `formData.displayName`。这样编辑名牌时，输入的内容和搜索词各有自己的存放位置。
+
+还有一个容易误读的细节。按 [API 接口模板](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/resources/codegen/vue3/api/api.ts.vm#L28-L42)手算，这列会得到 `displayName?: string`。模板在“允许编辑、非主键、不可空”三个条件同时满足时加上问号。与此同时，[表单规则模板](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/resources/codegen/vue3/views/form.vue.vm#L181-L192)会生成 `required: true`，输入框失焦时检查必填。只看 TypeScript 的问号，就推断用户能留空提交，在这个版本里会得出错误结论。
+
+回到开头的问题。Java 的 [Mapper 模板](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/resources/codegen/java/dal/mapper.vm#L19-L57)也会检查 `listOperation`。对普通字符串，它接着读 `listOperationCondition`。把两次预览中的条件调用并排写成差异，预期只有下面这个方法名发生变化。
+
+```diff
+- .likeIfPresent(BadgeDO::getDisplayName, reqVO.getDisplayName())
++ .eqIfPresent(BadgeDO::getDisplayName, reqVO.getDisplayName())
+```
+
+`BadgeDO::getDisplayName` 是 Java 的方法引用，查询框架用它定位要比较的列。右边的 `reqVO.getDisplayName()` 带括号，调用后取出这次请求里的搜索词。列和搜索词都可以保持原样，比较方式由外层方法决定。
+
+## 手算一次只关掉“查询”的预览
+
+保留“列表”“插入”“编辑”，只取消“查询”。先猜猜在 `index.vue` 里搜索 `displayName` 还能不能找到它。
+
+预期仍能找到表格列，搜索框和 `queryParams` 里的同名属性会消失。[分页请求模板](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/resources/codegen/java/controller/vo/pageReqVO.vm#L29-L44)也会跳过这列，Mapper 不再生成这条比较条件。编辑弹窗依然保留输入框。要验证这个判断，可以在[写入结果的位置](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/service/codegen/inner/CodegenEngine.java#L448-L454)打断点，按 `filePath` 分别查看每份 `content`。只统计字段名出现了几次，很容易漏掉它在不同上下文里的作用。
+
+最后再看一次[预览和下载入口](https://github.com/YunaiV/ruoyi-vue-pro/blob/f7fb283fa3bf62ae97f96dfbcc0d67bb870ac6a5/yudao-module-infra/src/main/java/cn/iocoder/yudao/module/infra/controller/admin/codegen/CodegenController.java#L138-L162)。两者各自调用 `generateCodes`，得到路径到源码文本的映射。预览把每一项转成文件路径和代码，下载则重新生成并打包成 ZIP。如果预览里的 Mapper 已经变成 `eqIfPresent`，线上仍能搜到部分匹配的名字，下一步就该核对实际部署的 Mapper 版本了。
+
+---
+
+[← 第 08 篇 · 新增与事务](/posts/ruoyi-08-create-user)　·　[回到目录](/posts/ruoyi-00-overview)　·　[第 10 篇 · 表单与流程 →](/posts/ruoyi-10-workflow)

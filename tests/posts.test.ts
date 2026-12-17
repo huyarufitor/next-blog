@@ -58,13 +58,14 @@ describe("category queries", () => {
     expect(
       categories.find((category) => category.slug === "technical-practice")
         ?.count,
-    ).toBe(11);
+    ).toBe((await getAllPosts()).filter((post) => post.category.name === "技术实践").length);
   });
 
   it("filters posts by category slug", async () => {
     const posts = await getPostsByCategory("technical-practice");
 
-    expect(posts).toHaveLength(11);
+    const expected = (await getAllPosts()).filter((post) => post.category.name === "技术实践");
+    expect(posts.map((post) => post.slug)).toEqual(expected.map((post) => post.slug));
     expect(posts).toContainEqual(expect.objectContaining({
       slug: "gpt-6-3-astra-project-maintenance",
       draft: false,
